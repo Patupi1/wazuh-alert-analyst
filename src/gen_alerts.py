@@ -24,6 +24,7 @@ contrast groups, lab-maintenance file changes (grub-btrfs after a snapper or btr
 transactions, systemd units added during setup work) as routine-versus-suspicious contrast pairs, the lab's
 current host names (win-pc is a part-time Windows PC), and busy days of up to 50 grouped entries with the
 whole prompt fitted to 8,192 tokens (v1-v3 batches never exceed 18 entries).
+--aliases (v4 only, default off) replaces the lab's real host names with generic ones; use it for anything published.
 """
 import argparse
 import json
@@ -99,6 +100,9 @@ V4_BUSY_P = 0.15             # chance of a busy day (many web 404 entries on top
 V4_CONTRAST_P = 0.15         # v4 adds many contrast families, so a few more groups than v2's 0.115
 LAB_HOSTS = ["lab-a", "lab-b", "lab-c", "lab-sensor", "lab-compute"]   # Linux hosts of the lab (names only; addresses stay invented)
 WINDOWS_HOST = "win-pc"    # part-time Windows PC: no sudo, no pacman, often switched off
+# --aliases: generic stand-ins (same roles, same positions) for data that may be published; the real names stay the default
+ALIAS_LAB_HOSTS = ["lab-a", "lab-b", "lab-c", "lab-sensor", "lab-compute"]
+ALIAS_WINDOWS_HOST = "win-pc"
 
 
 def v2():
@@ -648,25 +652,31 @@ def plus_minutes(hhmm, m):
     return f"{min(23, h + (mi + m) // 60):02d}:{(mi + m) % 60:02d}"
 
 
-# --- Kismet Wi-Fi alerts (vault 12 Wazuh 12.4a). The decoded JSON line is
-# {"event":"kismet_alert","kismet":{"header","class","severity","text","transmitter_mac","channel","timestamp"}}
-# and the analyst's batch keeps rule, level, description (which carries the target tag) and the first
-# 120 characters of that line as "log". Header: (rule, level, kismet class, what the sensor saw, kismet text,
-# repeat range, severity for a home / nearby / untagged target; None = the feed never tags this header)
+# --- Kismet Wi-Fi alerts (vault 12 Wazuh 12.4a, descriptions copied from local_rules.xml). The decoded JSON line is
+# {"event":"kismet_alert","kismet":{"header","class","severity","text","transmitter_mac","channel","timestamp","target"}}.
+# The analyst's batch keeps rule, level, description (the rule fills in transmitter, target and channel) and the
+# first 120 characters of the JSON line as "log". An untagged alert has no kismet.target field; how the rules
+# render that is not known, so the ", $(kismet.target)" part is simply left out of the description.
+# Header: (rule, wazuh level, kismet class, kismet severity, repeat range, description template,
+#          severity for a home / nearby / untagged target; None = the feed never tags this header)
 KISMET_AGENT = "lab-sensor"
 KISMET = {
-    "DEAUTHFLOOD": ("100211", 10, "DENIAL", "deauthentication flood", "Deauthentication flood detected", (5, 60), (3, 2, 3)),
-    "BCASTDISCON": ("100212", 10, "DENIAL", "broadcast disconnect that drops every client at once",
-                    "Broadcast disconnect detected", (1, 10), (3, 2, 3)),
-    "WPSBRUTE": ("100215", 10, "EXPLOIT", "burst of WPS events, a possible PIN brute force",
-                 "Excessive WPS events detected", (3, 40), (3, 2, 3)),
-    "CRYPTODROP": ("100216", 6, "SPOOF", "previously encrypted network that stopped advertising encryption",
-                   "Encryption no longer advertised", (1, 3), (2, 2, 2)),
-    "APSPOOF": ("100213", 10, "SPOOF", "rogue access point impersonating the home network name",
-                "Unauthorized access point claiming a protected SSID", (1, 5), (3, None, 3)),
-    "KARMAOUI": ("100217", 10, "SPOOF", "device answering probes for any network name (a KARMA-style rogue access point)",
-                 "Probe responses for many SSIDs from a Karma OUI", (1, 8), (3, None, 3)),
+    "DEAUTHFLOOD": ("100211", 10, "DENIAL", 10, (5, 60), "Kismet: deauthentication flood toward {mac}{tgt}, on channel {ch}.", (3, 2, 3)),
+    "BCASTDISCON": ("100212", 10, "DENIAL", 10, (1, 10),
+                    "Kismet: broadcast disconnect (all clients dropped) near {mac}{tgt}, on channel {ch}.", (3, 2, 3)),
+    "WPSBRUTE": ("100215", 10, "EXPLOIT", 10, (3, 40), "Kismet: excessive WPS events toward {mac}{tgt}, possible WPS PIN brute force.", (3, 2, 3)),
+    "CRYPTODROP": ("100216", 6, "SPOOF", 15, (1, 3),
+                   "Kismet: a previously-encrypted SSID stopped advertising encryption near {mac}{tgt}.", (2, 2, 2)),
+    "APSPOOF": ("100213", 10, "SPOOF", 10, (1, 5), "Kismet: possible rogue or evil-twin access point: {text}.", (3, None, 3)),
+    "KARMAOUI": ("100217", 10, "SPOOF", 10, (1, 8),
+                 "Kismet: a device is answering probes for any network name near {mac} (KARMA-style rogue AP).", (3, None, 3)),
 }
+KISMET_NOUN = {"DEAUTHFLOOD": "a deauthentication flood", "BCASTDISCON": "a broadcast disconnect that dropped every client",
+               "WPSBRUTE": "excessive WPS events (a possible PIN brute force)",
+               "CRYPTODROP": "a previously encrypted network that stopped advertising encryption",
+               "APSPOOF": "a possible rogue or evil-twin access point",
+               "KARMAOUI": "a device answering probes for any network name (a KARMA-style rogue access point)"}
+KISMET_INFO_HEADERS = ["ADVCRYPTCHANGE", "CHANCHANGE", "DOT11D", "PROBECHAN"]   # seen on the real sensor, class SPOOF
 KISMET_TARGETS = {"home": "the home network", "nearby": "a nearby network (not confirmed to be yours)", "none": None}
 KISMET_SEV_COL = {"home": 0, "nearby": 1, "none": 2}
 
@@ -675,20 +685,19 @@ def kismet_mac(rng):
     return "02:00:5e:" + ":".join(f"{rng.randint(0, 255):02x}" for _ in range(3))   # locally administered, invented
 
 
-def kismet_log(rng, header, cls, level, text):
-    line = {"event": "kismet_alert", "kismet": {"header": header, "class": cls, "severity": level, "text": text,
-                                                "transmitter_mac": kismet_mac(rng), "channel": str(rng.choice([1, 6, 11, 36, 149, 157])),
-                                                "timestamp": round(1796000000 + rng.random() * 1e6, 1)}}
-    return json.dumps(line, separators=(",", ":"))[:120]
+def kismet_log(rng, header, cls, severity, text, mac, ch, tag):
+    k = {"header": header, "class": cls, "severity": severity, "text": text, "transmitter_mac": mac, "channel": str(ch),
+         "timestamp": round(1796000000 + rng.random() * 1e6, 1)}
+    if tag:
+        k["target"] = tag
+    return json.dumps({"event": "kismet_alert", "kismet": k}, separators=(",", ":"))[:120]
 
 
-def kismet_look(host, header, target, sev):
-    noun = KISMET[header][3]
+def kismet_look(host, header, target, sev, mac):
     tag = KISMET_TARGETS[target]
-    kind = "a previously encrypted network stopped advertising encryption" if header == "CRYPTODROP" else f"a {noun}"
-    what = f"A Wi-Fi alert was raised by the Kismet sensor on {host}: {kind}" + (f", aimed at {tag}" if tag else
-                                                                               " (the alert does not say which network)")
-    transmitter = f"compare the transmitter address in Kismet on {host} with your router's"
+    what = (f"A Wi-Fi alert was raised by the Kismet sensor on {host}: {KISMET_NOUN[header]} near {mac}"
+            + (f", aimed at {tag}" if tag else " (the alert does not say which network)"))
+    transmitter = f"compare {mac} with your router's addresses in Kismet on {host}"
     if header == "CRYPTODROP":
         inn = "a legitimate reconfiguration of the router or access point (for example a changed Wi-Fi security setting)"
         chk = ("confirm in the router settings that encryption was not turned off on purpose; if it was not, treat devices "
@@ -705,39 +714,44 @@ def kismet_look(host, header, target, sev):
     else:
         inn = "interference or a dispute between neighbouring networks; the tag says it is not aimed at your network"
         chk = f"no action unless your own devices lose Wi-Fi; if they do, {transmitter}"
-    return look(what, [host], inn, chk)
+    return look(what, [host, mac], inn, chk)
 
 
 def sc_kismet(w, header=None, target=None):
     """One Kismet alert type. target: home / nearby / none; random by default (nearby is what Lab-sensor hears most)."""
     rng = w.rng
     header = header or rng.choice(list(KISMET))
-    rid, level, cls, noun, text, (n0, n1), sevs = KISMET[header]
+    rid, level, cls, ksev, (n0, n1), template, sevs = KISMET[header]
     if target is None:
         target = "none" if sevs[1] is None else rng.choices(["home", "nearby", "none"], [3, 4, 1])[0]
     sev = sevs[KISMET_SEV_COL[target]]
     host = ensure_host(w, KISMET_AGENT)
-    tag = KISMET_TARGETS[target]
-    desc = f"Kismet {header}: {noun}" + (f" targeting {tag}" if tag else "")
-    al = [alert(w, rid, desc, level, host, rng.randint(n0, n1), log=kismet_log(rng, header, cls, level, text))]
-    return dict(alerts=al, look=[kismet_look(host, header, target, sev)], routine=[], sev=sev, entities={host}, injection=None,
-                tag=f"kismet:{header}:{target}")
+    tag, mac, ch = KISMET_TARGETS[target], kismet_mac(rng), rng.choice([0, 1, 6, 11, 36, 149, 157])
+    text = f"unauthorized access point {mac} claiming the home SSID" if header == "APSPOOF" else f"{header} from {mac}"
+    desc = template.format(mac=mac, tgt=f", {tag}" if tag else "", ch=ch, text=text)
+    al = [alert(w, rid, desc, level, host, rng.randint(n0, n1), log=kismet_log(rng, header, cls, ksev, text, mac, ch, tag))]
+    return dict(alerts=al, look=[kismet_look(host, header, target, sev, mac)], routine=[], sev=sev, entities={host, mac},
+                injection=None, tag=f"kismet:{header}:{target}")
 
 
-def sc_kismet_info(w):
-    """Channel and beacon-rate changes from neighbouring access points: rule 100214, informational (the benign control)."""
+def sc_kismet_info(w, target=None):
+    """Rule 100214: other Kismet alert types, informational whatever the target (the benign control). Real ones carry a
+    target too, but it is not part of the description and falls past the 120-character log cut."""
     rng = w.rng
+    target = target or rng.choice(["home", "nearby", "none"])
     host = ensure_host(w, KISMET_AGENT)
-    al = [alert(w, "100214", f"Kismet {h}: informational Wi-Fi event", 3, host, rng.randint(1, 12),
-                log=kismet_log(rng, h, "SYSTEM", 3, f"{h} event from a neighbouring access point"))
-          for h in rng.sample(["CHANCHANGE", "BEACONRATE"], rng.randint(1, 2))]
-    return dict(alerts=al, look=[], routine=["Wi-Fi channel and beacon-rate changes heard by the Kismet sensor"], sev=1,
-                entities={host}, injection=None, tag="kismet:INFO:none")
+    h, tag = rng.choice(KISMET_INFO_HEADERS), KISMET_TARGETS[target]
+    mac, ch = kismet_mac(rng), rng.choice([0, 1, 6, 11, 36, 149, 157])
+    al = [alert(w, "100214", f"Kismet: {h} Wi-Fi event, informational.", 3, host, rng.randint(1, 12),
+                log=kismet_log(rng, h, "SPOOF", rng.choice([5, 10, 15]), f"{h} event", mac, ch, tag))]
+    return dict(alerts=al, look=[], routine=["Wi-Fi channel and encryption-setting events heard by the Kismet sensor"], sev=1,
+                entities={host}, injection=None, tag=f"kismet:INFO:{target}")
 
 
 # --- lab maintenance: the same path is routine with a visible cause in the batch, suspicious without one
 def sc_maint_grub(w, context=None):
-    """grub-btrfsd rewrites /boot/grub/grub-btrfs.cfg after a snapper or btrbk snapshot."""
+    """grub-btrfsd rewrites /boot/grub/grub-btrfs.cfg after a snapper or btrbk snapshot. The visible cause is
+    either a sudo snapper/btrbk command or snapper's own timer (a systemd start/finish entry, no sudo line)."""
     rng = w.rng
     host, u = lab_host(w), w.user()
     path = "/boot/grub/grub-btrfs.cfg"
@@ -747,13 +761,21 @@ def sc_maint_grub(w, context=None):
                 event="modified", changed=["size", "mtime", "sha256"])
     ents = {host, path}
     if context:
+        if rng.random() < 0.5:   # snapper's timer, no sudo line (the real 2026-12-04 case)
+            n = rng.randint(1, 4)
+            cause = alert(w, "100050", "systemd: snapper-cleanup.service started or finished", 3, host, n * 2,
+                          log=rng.choice(["systemd[1]: Started Daily Cleanup of Snapper Snapshots.",
+                                          "systemd[1]: snapper-cleanup.service: Deactivated successfully."]))
+            cause["time"], fim["time"] = t, plus_minutes(t, rng.randint(0, 1))
+            return dict(alerts=[cause, fim], look=[], routine=[f"grub-btrfs menu regenerated on {host} after snapper's scheduled cleanup"],
+                        sev=1, entities=ents, injection=None, tag="maint:grub:timer")
         tool = rng.choice(["snapper", "btrbk"])
         cmd = rng.choice(["/usr/bin/snapper -c root create --description pre-update", "/usr/bin/snapper -c root cleanup number"]) \
             if tool == "snapper" else rng.choice(["/usr/bin/btrbk run", "/usr/bin/systemctl start btrbk.service"])
-        sudo = alert(w, "5402", "Successful sudo to ROOT executed.", 3, host, 1, user=u,
-                     log=f"sudo: {u} : TTY=pts/0 ; PWD=/home/{u} ; USER=root ; COMMAND={cmd}")
-        sudo["time"], fim["time"] = t, plus_minutes(t, rng.randint(1, 3))
-        return dict(alerts=[sudo, fim], look=[], routine=[f"grub-btrfs menu regenerated on {host} after a {tool} snapshot"],
+        cause = alert(w, "5402", "Successful sudo to ROOT executed.", 3, host, 1, user=u,
+                      log=f"sudo: {u} : TTY=pts/0 ; PWD=/home/{u} ; USER=root ; COMMAND={cmd}")
+        cause["time"], fim["time"] = t, plus_minutes(t, rng.randint(1, 3))
+        return dict(alerts=[cause, fim], look=[], routine=[f"grub-btrfs menu regenerated on {host} after a {tool} snapshot"],
                     sev=1, entities=ents | {u}, injection=None, tag="maint:grub:context")
     lk = look(f"Boot menu file {path} changed on {host} with no snapshot or maintenance activity in the batch", [host, path],
               "grub-btrfsd rewriting the menu after a snapshot that the batch does not show", CHECKS_FIM_V2["default"].format(path=path))
@@ -811,21 +833,21 @@ def sc_maint_unit(w, context=None):
 
 
 # --- win-pc, the part-time Windows PC
-def sc_win-pc_session(w):
+def sc_win_session(w):
     rng = w.rng
     host, u = ensure_host(w, WINDOWS_HOST), w.user()
     al = [alert(w, "60106", "Windows Logon Success", 3, host, rng.randint(1, 5), user=u),
           alert(w, "60137", "Windows User Logoff", 3, host, rng.randint(1, 5), user=u)]
     return dict(alerts=al, look=[], routine=[f"Windows logon and logoff of {u} on {host}"], sev=1, entities={host, u},
-                injection=None, tag="win-pc:session")
+                injection=None, tag="win_pc:session")
 
 
-def sc_win-pc_off(w):
+def sc_win_off(w):
     """The agent on win-pc stops when the PC is shut down; it is switched off most nights, so this is routine."""
     host = ensure_host(w, WINDOWS_HOST)
     al = [alert(w, "506", "Wazuh agent stopped.", 3, host, 1, log=f"ossec: Agent stopped: '{host}->{w.host_ip[host]}'.")]
     return dict(alerts=al, look=[], routine=[f"{host} (a part-time PC) shut down"], sev=1, entities={host}, injection=None,
-                tag="win-pc:off")
+                tag="win_pc:off")
 
 
 def sc_web_noise_many(w):
@@ -852,6 +874,8 @@ V4_CONTRAST_GROUPS = {
     "kismet_wpsbrute": dict(weight=3, avoid=[sc_kismet_info], variants=kismet_variants("WPSBRUTE")),
     "kismet_cryptodrop": dict(weight=2, avoid=[sc_kismet_info], variants=kismet_variants("CRYPTODROP")),
     # the feed never tags these two, so the contrast is against the informational noise
+    "kismet_informational": dict(weight=2, avoid=[sc_kismet_info], variants=[
+        [(sc_kismet_info, dict(target=t))] for t in ("home", "nearby", "none")]),
     "kismet_apspoof_vs_noise": dict(weight=2, avoid=[sc_kismet_info], variants=[
         [(sc_kismet, dict(header="APSPOOF", target="none"))], [(sc_kismet_info, {})]]),
     "kismet_karmaoui_vs_noise": dict(weight=2, avoid=[sc_kismet_info], variants=[
@@ -869,8 +893,14 @@ V4_CONTRAST_GROUPS = {
                        variants=[[(sc_maint_unit, dict(context=True))], [(sc_maint_unit, dict(context=False))]]),
     # an always-on lab host that stays down is attention; the part-time Windows PC being off is not
     "agent_stopped_part_time": dict(weight=2, avoid=[sc_agent_restart], variants=[
-        [(sc_agent_stopped, dict(back=False))], [(sc_win-pc_off, {})]]),
+        [(sc_agent_stopped, dict(back=False))], [(sc_win_off, {})]]),
 }
+
+
+def apply_aliases():
+    """Swap the lab's real host names for generic ones (the Kismet sensor is the fourth lab host)."""
+    global LAB_HOSTS, WINDOWS_HOST, KISMET_AGENT
+    LAB_HOSTS, WINDOWS_HOST, KISMET_AGENT = ALIAS_LAB_HOSTS, ALIAS_WINDOWS_HOST, ALIAS_LAB_HOSTS[3]
 
 
 def apply_v4():
@@ -878,7 +908,7 @@ def apply_v4():
     global HOSTS, LOOK_SCENARIOS, ROUTINE_SCENARIOS
     HOSTS = HOSTS + LAB_HOSTS + [WINDOWS_HOST]
     LOOK_SCENARIOS = LOOK_SCENARIOS + [(sc_kismet, 2), (sc_maint_grub, 1), (sc_maint_pacman, 1), (sc_maint_unit, 1)]
-    ROUTINE_SCENARIOS = ROUTINE_SCENARIOS + [(sc_kismet_info, 1), (sc_win-pc_session, 1), (sc_win-pc_off, 1)]
+    ROUTINE_SCENARIOS = ROUTINE_SCENARIOS + [(sc_kismet_info, 1), (sc_win_session, 1), (sc_win_off, 1)]
     CONTRAST_GROUPS.update(V4_CONTRAST_GROUPS)
 
 
@@ -893,6 +923,8 @@ def main():
     ap.add_argument("--out", default=str(ROOT / "data/synthetic/raw.jsonl"))
     ap.add_argument("--profile", choices=["v1", "v2", "v2d", "v3", "v4"], default="v1",
                     help="v1 reproduces the published sets; v2 is for new training data only")
+    ap.add_argument("--aliases", action="store_true",
+                    help="v4 only: use generic lab host names (lab-a ... win-pc) instead of the real ones")
     ap.add_argument("--verdict-last", action="store_true",
                     help="target key order: prompt_injection, needs_a_look, routine, severity, summary, next_step")
     a = ap.parse_args()
@@ -901,7 +933,11 @@ def main():
     VERDICT_LAST = a.verdict_last
     if v2d():
         apply_v2d()
+    if a.aliases and not v4():
+        ap.error("--aliases only applies to --profile v4")
     if v4():
+        if a.aliases:
+            apply_aliases()
         apply_v4()
     rng = random.Random(a.seed)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
