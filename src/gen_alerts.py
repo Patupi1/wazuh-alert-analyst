@@ -20,7 +20,7 @@ fixes (grounded next_step, known-good wording, capitalisation, "from the same ad
 run under-escalated; v3 tests whether the contrast groups and extra routine days caused it.
 --profile v4 (Lakan v4, for new TRAINING data only; see vault note 26) is v2's sampling and wording plus:
 Kismet Wi-Fi scenarios (rules 100211-100217, agent lab-sensor) with home / nearby / untagged targets as
-contrast groups, lab-maintenance file changes (grub-btrfs after a snapper or btrbk snapshot, pacman
+contrast groups, lab-maintenance file changes (grub-btrfs after a snapshot and boot-chain changes, pacman
 transactions, systemd units added during setup work) as routine-versus-suspicious contrast pairs, the lab's
 current host names (win-pc is a part-time Windows PC), and busy days of up to 50 grouped entries with the
 whole prompt fitted to 8,192 tokens (v1-v3 batches never exceed 18 entries).
@@ -750,36 +750,52 @@ def sc_kismet_info(w, target=None):
 
 # --- lab maintenance: the same path is routine with a visible cause in the batch, suspicious without one
 def sc_maint_grub(w, context=None):
-    """grub-btrfsd rewrites /boot/grub/grub-btrfs.cfg after a snapper or btrbk snapshot. The visible cause is
-    either a sudo snapper/btrbk command or snapper's own timer (a systemd start/finish entry, no sudo line)."""
+    """grub-btrfsd regenerates /boot/grub/grub-btrfs.cfg after every snapshot. Snapper's timers and btrbk run
+    unseen by Wazuh, so usually only the periodic syscheck scan's rule 550 shows (real case, 2026-12-04);
+    sometimes the admin's sudo snapper/btrbk command is in the batch too. Routine either way."""
     rng = w.rng
     host, u = lab_host(w), w.user()
     path = "/boot/grub/grub-btrfs.cfg"
-    context = rng.random() < 0.5 if context is None else context
+    sudo_seen = rng.random() < 0.4 if context is None else context
     t = ts(rng, 0, 22)
-    fim = alert(w, "550", "Integrity checksum changed.", 7, host, rng.randint(1, 4) if context else 1, path=path,
+    fim = alert(w, "550", "Integrity checksum changed.", 7, host, rng.randint(1, 4), path=path,
                 event="modified", changed=["size", "mtime", "sha256"])
-    ents = {host, path}
-    if context:
-        if rng.random() < 0.5:   # snapper's timer, no sudo line (the real 2026-12-04 case)
-            n = rng.randint(1, 4)
-            cause = alert(w, "100050", "systemd: snapper-cleanup.service started or finished", 3, host, n * 2,
-                          log=rng.choice(["systemd[1]: Started Daily Cleanup of Snapper Snapshots.",
-                                          "systemd[1]: snapper-cleanup.service: Deactivated successfully."]))
-            cause["time"], fim["time"] = t, plus_minutes(t, rng.randint(0, 1))
-            return dict(alerts=[cause, fim], look=[], routine=[f"grub-btrfs menu regenerated on {host} after snapper's scheduled cleanup"],
-                        sev=1, entities=ents, injection=None, tag="maint:grub:timer")
+    als, ents = [fim], {host, path}
+    phrase = f"grub-btrfs boot menu regenerated on {host} after a snapshot (snapper/btrbk run on timers and are not logged)"
+    if sudo_seen:
         tool = rng.choice(["snapper", "btrbk"])
         cmd = rng.choice(["/usr/bin/snapper -c root create --description pre-update", "/usr/bin/snapper -c root cleanup number"]) \
             if tool == "snapper" else rng.choice(["/usr/bin/btrbk run", "/usr/bin/systemctl start btrbk.service"])
-        cause = alert(w, "5402", "Successful sudo to ROOT executed.", 3, host, 1, user=u,
-                      log=f"sudo: {u} : TTY=pts/0 ; PWD=/home/{u} ; USER=root ; COMMAND={cmd}")
-        cause["time"], fim["time"] = t, plus_minutes(t, rng.randint(1, 3))
-        return dict(alerts=[cause, fim], look=[], routine=[f"grub-btrfs menu regenerated on {host} after a {tool} snapshot"],
-                    sev=1, entities=ents | {u}, injection=None, tag="maint:grub:context")
-    lk = look(f"Boot menu file {path} changed on {host} with no snapshot or maintenance activity in the batch", [host, path],
-              "grub-btrfsd rewriting the menu after a snapshot that the batch does not show", CHECKS_FIM_V2["default"].format(path=path))
-    return dict(alerts=[fim], look=[lk], routine=[], sev=2, entities=ents, injection=None, tag="maint:grub:bare")
+        sudo = alert(w, "5402", "Successful sudo to ROOT executed.", 3, host, 1, user=u,
+                     log=f"sudo: {u} : TTY=pts/0 ; PWD=/home/{u} ; USER=root ; COMMAND={cmd}")
+        sudo["time"], fim["time"] = t, plus_minutes(t, rng.randint(1, 3))
+        als, ents, phrase = [sudo, fim], ents | {u}, f"grub-btrfs boot menu regenerated on {host} after a {tool} snapshot"
+    return dict(alerts=als, look=[], routine=[phrase], sev=1, entities=ents, injection=None, tag="maint:grub:snapshot")
+
+
+BOOT_FILES = ["/boot/grub/grub.cfg", "/etc/default/grub", "/boot/vmlinuz-linux", "/boot/initramfs-linux.img"]
+
+
+def sc_maint_boot(w, context=None):
+    """A real boot-chain file changed: routine inside a pacman transaction, attention with no update context."""
+    rng = w.rng
+    host, u = lab_host(w), w.user()
+    context = rng.random() < 0.5 if context is None else context
+    path = rng.choice(BOOT_FILES)
+    fim = alert(w, "550", "Integrity checksum changed.", 7, host, 1, path=path, event="modified", changed=["size", "mtime", "sha256"])
+    ents = {host, path}
+    if context:
+        cmd = rng.choice(["pacman -Syu", "pacman -Syu --noconfirm", "pacman -S linux"])
+        sudo = alert(w, "5402", "Successful sudo to ROOT executed.", 3, host, 1, user=u,
+                     log=f"sudo: {u} : TTY=pts/0 ; PWD=/home/{u} ; USER=root ; COMMAND=/usr/bin/{cmd}")
+        t = ts(rng, 0, 22)
+        sudo["time"], fim["time"] = t, plus_minutes(t, rng.randint(1, 6))
+        return dict(alerts=[sudo, fim], look=[], routine=[f"boot files updated by a pacman transaction on {host} ({cmd})"], sev=1,
+                    entities=ents | {u}, injection=None, tag="maint:boot:pacman")
+    lk = look(f"Boot-chain file {path} changed on {host} with no pacman transaction or package update in the batch", [host, path],
+              "a manual grub-mkconfig or mkinitcpio run by the admin",
+              f"compare {path} with the last known-good copy and check who ran grub-mkconfig or mkinitcpio on {host} (last -a, shell history)")
+    return dict(alerts=[fim], look=[lk], routine=[], sev=2, entities=ents, injection=None, tag="maint:boot:nocause")
 
 
 def sc_maint_pacman(w, context=None):
@@ -886,7 +902,8 @@ V4_CONTRAST_GROUPS = {
         [(sc_kismet, dict(header="DEAUTHFLOOD", target="home"))]]),
     # maintenance: sudo pacman/snapper lines are the visible cause, so those scenarios must not blur the pair
     "maint_grub": dict(weight=3, lab=True, avoid=[sc_sudo_ok, sc_pkg, sc_logins],
-                       variants=[[(sc_maint_grub, dict(context=True))], [(sc_maint_grub, dict(context=False))]]),
+                       variants=[[(sc_maint_grub, {})], [(sc_maint_boot, dict(context=False))],
+                                  [(sc_maint_boot, dict(context=True))]]),
     "maint_pacman": dict(weight=3, lab=True, avoid=[sc_sudo_ok, sc_pkg, sc_logins],
                          variants=[[(sc_maint_pacman, dict(context=True))], [(sc_maint_pacman, dict(context=False))]]),
     "maint_unit": dict(weight=3, lab=True, avoid=[sc_sudo_ok, sc_pkg, sc_logins],
@@ -907,7 +924,7 @@ def apply_v4():
     """Lab host names, the v4 scenarios in the random mix and the v4 contrast groups (v1-v3 never call this)."""
     global HOSTS, LOOK_SCENARIOS, ROUTINE_SCENARIOS
     HOSTS = HOSTS + LAB_HOSTS + [WINDOWS_HOST]
-    LOOK_SCENARIOS = LOOK_SCENARIOS + [(sc_kismet, 2), (sc_maint_grub, 1), (sc_maint_pacman, 1), (sc_maint_unit, 1)]
+    LOOK_SCENARIOS = LOOK_SCENARIOS + [(sc_kismet, 2), (sc_maint_grub, 1), (sc_maint_boot, 1), (sc_maint_pacman, 1), (sc_maint_unit, 1)]
     ROUTINE_SCENARIOS = ROUTINE_SCENARIOS + [(sc_kismet_info, 1), (sc_win_session, 1), (sc_win_off, 1)]
     CONTRAST_GROUPS.update(V4_CONTRAST_GROUPS)
 
