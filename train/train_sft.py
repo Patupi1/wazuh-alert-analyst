@@ -32,6 +32,9 @@ if "--backend" not in sys.argv or sys.argv[sys.argv.index("--backend") + 1] == "
         sys.modules[_m] = None
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+# transformers 5.x loads the hub "kernels" package by default; it refuses Pascal GPUs (Lab-compute's GTX 1080 Ti,
+# compute 6.1) and crashes model loading. Harmless to disable everywhere (vault note 26, smoke test 2026-12-04).
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 import torch  # noqa: E402
 from aligntune.core.backend_factory import create_sft_trainer  # noqa: E402
 
@@ -54,18 +57,25 @@ ap.add_argument("--seq", type=int, default=2048)
 ap.add_argument("--lora-r", type=int, default=16)
 ap.add_argument("--no-4bit", action="store_true")
 ap.add_argument("--seed", type=int, default=42)
+ap.add_argument("--precision", choices=["bf16", "fp16", "fp32"], help="default: from the GPU (>=8 bf16, 7.x fp16, <7 fp32)")
 a = ap.parse_args()
 
 # Native bf16 needs compute capability >= 8 (Ampere+). torch.cuda.is_bf16_supported() also
 # returns True on a T4 (sm_75) through emulation, which made training ~10x slower
 # (261 s/step); so decide from the capability and pass the precision to AlignTune explicitly.
-bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8
+# Below compute capability 7 (Pascal, e.g. Lab-compute's GTX 1080 Ti) fp16 brings no speed gain (cuBLAS computes it in
+# fp32) and has no tensor cores, so train in plain fp32: 4-bit NF4 weights with fp32 compute, no mixed precision
+# (measured 2026-12-04: about 210 tokens/s for a 4B model, vault note 26). --precision overrides the choice.
+cap = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0
+prec = a.precision or ("bf16" if cap >= 8 else "fp16" if cap >= 7 else "fp32")
+bf16 = prec == "bf16"
+print(f"[train_sft] compute capability {cap}: precision {prec}", flush=True)
 local = a.dataset.endswith(".jsonl")
 kw = {}
 if not local:
     kw["subset"] = a.subset
 if not a.no_4bit:
-    kw["quantization"] = {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "bfloat16" if bf16 else "float16"}
+    kw["quantization"] = {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}[prec]}
 
 t0 = time.time()
 trainer = create_sft_trainer(
@@ -94,9 +104,9 @@ trainer = create_sft_trainer(
     lora_alpha=2 * a.lora_r,
     lora_dropout=0.05,
     lora_target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-    precision="bf16" if bf16 else "fp16",
-    bf16=bf16,
-    fp16=not bf16,
+    precision=prec,              # "fp32": accepted by AlignTune? unverified (only run on Colab so far)
+    bf16=prec == "bf16",
+    fp16=prec == "fp16",
     gradient_checkpointing=True,
     logging_steps=10,
     save_steps=100,
