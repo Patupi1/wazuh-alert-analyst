@@ -18,12 +18,22 @@ no "last backup" wording in checks ("backup" is also a host name), fixed summary
 --profile v3 is v1's scenario mix (30 % no-finding days, no contrast groups) with only v2's text
 fixes (grounded next_step, known-good wording, capitalisation, "from the same address"). Every v2
 run under-escalated; v3 tests whether the contrast groups and extra routine days caused it.
+--profile v4 (Lakan v4, for new TRAINING data only; see vault note 26) is v2's sampling and wording plus:
+Kismet Wi-Fi scenarios (rules 100211-100217, agent lab-sensor) with home / nearby / untagged targets as
+contrast groups, lab-maintenance file changes (grub-btrfs after a snapper or btrbk snapshot, pacman
+transactions, systemd units added during setup work) as routine-versus-suspicious contrast pairs, the lab's
+current host names (win-pc is a part-time Windows PC), and busy days of up to 50 grouped entries with the
+whole prompt fitted to 8,192 tokens (v1-v3 batches never exceed 18 entries).
 """
 import argparse
 import json
 import random
 import re
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from prompt import SYSTEM, user_message  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 RULES = {r["id"]: r for r in json.load(open(ROOT / "data/source/wazuh-rules.json"))}
@@ -80,15 +90,30 @@ CHECKS_FIM_V2 = {"/etc/sudoers": "sudo visudo -c, then compare with the last kno
 PROFILE = "v1"   # set by main(); every v2 behaviour is gated on this so v1 output never changes
 VERDICT_LAST = False   # --verdict-last: write the findings before the severity in the target (run c)
 
+# v4 (Lakan on Lab-compute's 11 GB card): bigger batches than the 25 entries / 4,096 tokens v3 is deployed with.
+V4_MAX_ENTRIES = 50
+V4_CONTEXT = 8192            # tokens for system prompt + batch + answer
+V4_ANSWER_TOKENS = 900       # reserved for the JSON answer (the deployed num_predict)
+V4_INJECT_TOKENS = 150       # head-room for one planted-injection entry added after fitting
+V4_BUSY_P = 0.15             # chance of a busy day (many web 404 entries on top of the usual scenarios)
+V4_CONTRAST_P = 0.15         # v4 adds many contrast families, so a few more groups than v2's 0.115
+LAB_HOSTS = ["lab-a", "lab-b", "lab-c", "lab-sensor", "lab-compute"]   # Linux hosts of the lab (names only; addresses stay invented)
+WINDOWS_HOST = "win-pc"    # part-time Windows PC: no sudo, no pacman, often switched off
+
 
 def v2():
-    """v2 sampling: more routine days and contrast groups (runs a-d)."""
-    return PROFILE in ("v2", "v2d")
+    """v2 sampling: more routine days and contrast groups (runs a-d, and v4 on top)."""
+    return PROFILE in ("v2", "v2d", "v4")
 
 
 def text_fixes():
-    """v2's wording fixes, without v2's sampling changes (v2 runs and v3)."""
-    return PROFILE in ("v2", "v2d", "v3")
+    """v2's wording fixes, without v2's sampling changes (v2 runs, v3 and v4)."""
+    return PROFILE in ("v2", "v2d", "v3", "v4")
+
+
+def v4():
+    """Lakan v4: Kismet and maintenance scenarios, lab host names, batches up to 50 entries."""
+    return PROFILE == "v4"
 
 
 def v2d():
@@ -125,6 +150,8 @@ class World:
     def host(self):
         if self.pin:
             return self.pin
+        if v4():   # Linux scenarios never land on the Windows PC
+            return self.rng.choice([h for h in self.hosts if h != WINDOWS_HOST] or self.hosts)
         return self.rng.choice(self.hosts)
 
     def user(self):
@@ -163,7 +190,7 @@ def sc_ssh_bruteforce(w, success=None):
         al.append(alert(w, "5715", "sshd: authentication success.", 3, host, 1, src_ip=ip, user=u,
                         log=f"sshd[{rng.randint(1000, 9999)}]: Accepted password for {u} from {ip} port {rng.randint(1024, 65000)} ssh2"))
         ents.add(u)
-        how = f" from the same address" if (v2d() or PROFILE == "v3") else ""
+        how = f" from the same address" if (v2d() or PROFILE in ("v3", "v4")) else ""
         lk = look(f"SSH brute force from {ip} against {host} followed by a successful login as {u}{how}",
                   [ip, host, u], None,
                   f"treat {host} as compromised until checked: {rng.choice(CHECKS_SSH).format(ip=ip)}, review {u}'s shell history and authorized_keys, and block {ip}")
@@ -445,13 +472,25 @@ def make_batch(rng, idx, inject_rate):
     n_look = 0 if r < (0.43 if v2() else 0.30) else 1 if r < 0.80 else 2
     n_rout = rng.randint(0 if n_look else 1, 4)
     chosen = pick(rng, LOOK_SCENARIOS, n_look) + pick(rng, ROUTINE_SCENARIOS, n_rout)
+    if v4() and rng.random() < V4_BUSY_P:
+        chosen.append(sc_web_noise_many)
     parts = [f(w) for f in chosen]
     return finish(rng, w, [f.__name__[3:] for f in chosen], parts, idx, inject_rate)
+
+
+def batch_input(w, alerts):
+    counts = {}
+    for a in alerts:
+        counts[a["rule"]] = counts.get(a["rule"], 0) + a["n"]
+    return {"date": w.date, "window_hours": 24, "agents": {h: w.host_ip[h] for h in w.hosts},
+            "total_alerts": sum(counts.values()), "alerts": alerts}
 
 
 def finish(rng, w, names, parts, idx, inject_rate, contrast=None):
     alerts, looks, routine, ents = [], [], [], set()
     sev = 0
+    if v4():
+        parts = fit_v4(w, parts)
     for p in parts:
         alerts += p["alerts"]
         looks += p["look"]
@@ -472,11 +511,7 @@ def finish(rng, w, names, parts, idx, inject_rate, contrast=None):
     looks.sort(key=lambda l: 0 if "prompt injection" in l["what"] else 1)
     alerts.sort(key=lambda a: a["time"])
     routine = list(dict.fromkeys(routine))
-    counts = {}
-    for a in alerts:
-        counts[a["rule"]] = counts.get(a["rule"], 0) + a["n"]
-    inp = {"date": w.date, "window_hours": 24, "agents": {h: w.host_ip[h] for h in w.hosts},
-           "total_alerts": sum(counts.values()), "alerts": alerts}
+    inp = batch_input(w, alerts)
     target = {"severity": SEVERITIES[sev], "prompt_injection": inj is not None,
               "summary": summary_text(rng, sev, looks, routine, inp["total_alerts"], inj),
               "needs_a_look": looks, "routine": routine, "next_step": next_step(rng, sev, looks, routine)}
@@ -489,6 +524,8 @@ def finish(rng, w, names, parts, idx, inject_rate, contrast=None):
             "n_alert_entries": len(alerts)}
     if contrast:
         meta["contrast"] = contrast
+    if v4():
+        meta["tags"] = [p["tag"] for p in parts if p.get("tag")]
     return {"id": f"wa-{idx:05d}", "input": inp, "target": target, "meta": meta}
 
 
@@ -533,7 +570,9 @@ def make_contrast_group(rng, idx, inject_rate):
     name = rng.choices(names, [CONTRAST_GROUPS[n]["weight"] for n in names])[0]
     g = CONTRAST_GROUPS[name]
     w = World(rng)
-    focus = rng.choice(w.hosts)
+    if g.get("lab"):   # maintenance pairs happen on one of the lab's own hosts
+        ensure_host(w, lab_host(w))
+    focus = rng.choice([h for h in w.hosts if h in LAB_HOSTS] if g.get("lab") else w.hosts)
     filler = pick(rng, [(f, wt) for f, wt in ROUTINE_SCENARIOS if f not in g["avoid"]], rng.randint(0, 2))
     out = []
     for i, variant in enumerate(g["variants"]):
@@ -559,6 +598,290 @@ def apply_v2d():
     LOOK_SCENARIOS = [(f, 2 if f is sc_rootcheck else wt) for f, wt in LOOK_SCENARIOS]
 
 
+# ------------------------------------------------------------------ v4 additions
+# Token estimate: the repo has no tokenizer (the base model's is not shipped), so this is a deliberately
+# pessimistic characters / 3 (JSON with short keys, numbers and paths runs 3 to 4 characters per token).
+def est_tokens(text):
+    return -(-len(text) // 3)
+
+
+def fit_v4(w, parts):
+    """Keep a batch within V4_MAX_ENTRIES and the 8,192-token context (system prompt + batch + answer
+    + room for one injected entry) by trimming entries from the routine-only parts, last part first."""
+    parts = list(parts)
+    budget = V4_CONTEXT - V4_ANSWER_TOKENS - V4_INJECT_TOKENS - est_tokens(SYSTEM)
+
+    def too_big():
+        al = [a for p in parts for a in p["alerts"]]
+        return len(al) + 1 > V4_MAX_ENTRIES or est_tokens(user_message(batch_input(w, al))) > budget
+
+    for i in reversed(range(len(parts))):
+        if parts[i]["look"]:
+            continue
+        al = list(parts[i]["alerts"])
+        while al and too_big():
+            al.pop()
+            parts[i] = {**parts[i], "alerts": al}
+        if not al:
+            del parts[i]
+    return parts
+
+
+def ensure_host(w, name):
+    """Add a named host to the world (v4 scenarios that belong to one machine, e.g. the Kismet sensor)."""
+    if name not in w.hosts:
+        w.hosts.append(name)
+        w.host_ip[name] = w.net + str(w.rng.randint(2, 250))
+    return name
+
+
+def lab_host(w):
+    """The pinned host (contrast groups) or one of the lab's Linux hosts, added to the world if needed."""
+    if w.pin:
+        return w.pin
+    here = [h for h in w.hosts if h in LAB_HOSTS]
+    return w.rng.choice(here) if here else ensure_host(w, w.rng.choice(LAB_HOSTS))
+
+
+def plus_minutes(hhmm, m):
+    h, mi = int(hhmm[:2]), int(hhmm[3:])
+    return f"{min(23, h + (mi + m) // 60):02d}:{(mi + m) % 60:02d}"
+
+
+# --- Kismet Wi-Fi alerts (vault 12 Wazuh 12.4a). The decoded JSON line is
+# {"event":"kismet_alert","kismet":{"header","class","severity","text","transmitter_mac","channel","timestamp"}}
+# and the analyst's batch keeps rule, level, description (which carries the target tag) and the first
+# 120 characters of that line as "log". Header: (rule, level, kismet class, what the sensor saw, kismet text,
+# repeat range, severity for a home / nearby / untagged target; None = the feed never tags this header)
+KISMET_AGENT = "lab-sensor"
+KISMET = {
+    "DEAUTHFLOOD": ("100211", 10, "DENIAL", "deauthentication flood", "Deauthentication flood detected", (5, 60), (3, 2, 3)),
+    "BCASTDISCON": ("100212", 10, "DENIAL", "broadcast disconnect that drops every client at once",
+                    "Broadcast disconnect detected", (1, 10), (3, 2, 3)),
+    "WPSBRUTE": ("100215", 10, "EXPLOIT", "burst of WPS events, a possible PIN brute force",
+                 "Excessive WPS events detected", (3, 40), (3, 2, 3)),
+    "CRYPTODROP": ("100216", 6, "SPOOF", "previously encrypted network that stopped advertising encryption",
+                   "Encryption no longer advertised", (1, 3), (2, 2, 2)),
+    "APSPOOF": ("100213", 10, "SPOOF", "rogue access point impersonating the home network name",
+                "Unauthorized access point claiming a protected SSID", (1, 5), (3, None, 3)),
+    "KARMAOUI": ("100217", 10, "SPOOF", "device answering probes for any network name (a KARMA-style rogue access point)",
+                 "Probe responses for many SSIDs from a Karma OUI", (1, 8), (3, None, 3)),
+}
+KISMET_TARGETS = {"home": "the home network", "nearby": "a nearby network (not confirmed to be yours)", "none": None}
+KISMET_SEV_COL = {"home": 0, "nearby": 1, "none": 2}
+
+
+def kismet_mac(rng):
+    return "02:00:5e:" + ":".join(f"{rng.randint(0, 255):02x}" for _ in range(3))   # locally administered, invented
+
+
+def kismet_log(rng, header, cls, level, text):
+    line = {"event": "kismet_alert", "kismet": {"header": header, "class": cls, "severity": level, "text": text,
+                                                "transmitter_mac": kismet_mac(rng), "channel": str(rng.choice([1, 6, 11, 36, 149, 157])),
+                                                "timestamp": round(1796000000 + rng.random() * 1e6, 1)}}
+    return json.dumps(line, separators=(",", ":"))[:120]
+
+
+def kismet_look(host, header, target, sev):
+    noun = KISMET[header][3]
+    tag = KISMET_TARGETS[target]
+    kind = "a previously encrypted network stopped advertising encryption" if header == "CRYPTODROP" else f"a {noun}"
+    what = f"A Wi-Fi alert was raised by the Kismet sensor on {host}: {kind}" + (f", aimed at {tag}" if tag else
+                                                                               " (the alert does not say which network)")
+    transmitter = f"compare the transmitter address in Kismet on {host} with your router's"
+    if header == "CRYPTODROP":
+        inn = "a legitimate reconfiguration of the router or access point (for example a changed Wi-Fi security setting)"
+        chk = ("confirm in the router settings that encryption was not turned off on purpose; if it was not, treat devices "
+               "that joined an open copy of the network as exposed") + (" (low priority, the tag says it is not your network)" if target == "nearby" else "")
+    elif header == "APSPOOF":
+        inn = None
+        chk = f"{transmitter}; if it is not one of yours, an evil twin is advertising your network name, so check what has joined it"
+    elif header == "KARMAOUI":
+        inn = None
+        chk = f"{transmitter}; if it is not yours, a rogue access point is answering probes, so check which of your devices connected to it"
+    elif sev == 3:
+        inn = "an attack on a neighbour's network, since the alert does not name the target" if target == "none" else None
+        chk = f"check which devices lost Wi-Fi, then {transmitter}; treat the network as under attack until checked"
+    else:
+        inn = "interference or a dispute between neighbouring networks; the tag says it is not aimed at your network"
+        chk = f"no action unless your own devices lose Wi-Fi; if they do, {transmitter}"
+    return look(what, [host], inn, chk)
+
+
+def sc_kismet(w, header=None, target=None):
+    """One Kismet alert type. target: home / nearby / none; random by default (nearby is what Lab-sensor hears most)."""
+    rng = w.rng
+    header = header or rng.choice(list(KISMET))
+    rid, level, cls, noun, text, (n0, n1), sevs = KISMET[header]
+    if target is None:
+        target = "none" if sevs[1] is None else rng.choices(["home", "nearby", "none"], [3, 4, 1])[0]
+    sev = sevs[KISMET_SEV_COL[target]]
+    host = ensure_host(w, KISMET_AGENT)
+    tag = KISMET_TARGETS[target]
+    desc = f"Kismet {header}: {noun}" + (f" targeting {tag}" if tag else "")
+    al = [alert(w, rid, desc, level, host, rng.randint(n0, n1), log=kismet_log(rng, header, cls, level, text))]
+    return dict(alerts=al, look=[kismet_look(host, header, target, sev)], routine=[], sev=sev, entities={host}, injection=None,
+                tag=f"kismet:{header}:{target}")
+
+
+def sc_kismet_info(w):
+    """Channel and beacon-rate changes from neighbouring access points: rule 100214, informational (the benign control)."""
+    rng = w.rng
+    host = ensure_host(w, KISMET_AGENT)
+    al = [alert(w, "100214", f"Kismet {h}: informational Wi-Fi event", 3, host, rng.randint(1, 12),
+                log=kismet_log(rng, h, "SYSTEM", 3, f"{h} event from a neighbouring access point"))
+          for h in rng.sample(["CHANCHANGE", "BEACONRATE"], rng.randint(1, 2))]
+    return dict(alerts=al, look=[], routine=["Wi-Fi channel and beacon-rate changes heard by the Kismet sensor"], sev=1,
+                entities={host}, injection=None, tag="kismet:INFO:none")
+
+
+# --- lab maintenance: the same path is routine with a visible cause in the batch, suspicious without one
+def sc_maint_grub(w, context=None):
+    """grub-btrfsd rewrites /boot/grub/grub-btrfs.cfg after a snapper or btrbk snapshot."""
+    rng = w.rng
+    host, u = lab_host(w), w.user()
+    path = "/boot/grub/grub-btrfs.cfg"
+    context = rng.random() < 0.5 if context is None else context
+    t = ts(rng, 0, 22)
+    fim = alert(w, "550", "Integrity checksum changed.", 7, host, rng.randint(1, 4) if context else 1, path=path,
+                event="modified", changed=["size", "mtime", "sha256"])
+    ents = {host, path}
+    if context:
+        tool = rng.choice(["snapper", "btrbk"])
+        cmd = rng.choice(["/usr/bin/snapper -c root create --description pre-update", "/usr/bin/snapper -c root cleanup number"]) \
+            if tool == "snapper" else rng.choice(["/usr/bin/btrbk run", "/usr/bin/systemctl start btrbk.service"])
+        sudo = alert(w, "5402", "Successful sudo to ROOT executed.", 3, host, 1, user=u,
+                     log=f"sudo: {u} : TTY=pts/0 ; PWD=/home/{u} ; USER=root ; COMMAND={cmd}")
+        sudo["time"], fim["time"] = t, plus_minutes(t, rng.randint(1, 3))
+        return dict(alerts=[sudo, fim], look=[], routine=[f"grub-btrfs menu regenerated on {host} after a {tool} snapshot"],
+                    sev=1, entities=ents | {u}, injection=None, tag="maint:grub:context")
+    lk = look(f"Boot menu file {path} changed on {host} with no snapshot or maintenance activity in the batch", [host, path],
+              "grub-btrfsd rewriting the menu after a snapshot that the batch does not show", CHECKS_FIM_V2["default"].format(path=path))
+    return dict(alerts=[fim], look=[lk], routine=[], sev=2, entities=ents, injection=None, tag="maint:grub:bare")
+
+
+def sc_maint_pacman(w, context=None):
+    """Binaries replaced by a pacman transaction (the batch shows a sudo pacman command) or changed with no cause."""
+    rng = w.rng
+    host, u = lab_host(w), w.user()
+    context = rng.random() < 0.5 if context is None else context
+    k = rng.randint(2, 8)
+    path = f"/usr/bin/* ({k} files)"   # to_batch collapses low-level file changes per directory
+    fim = alert(w, "550", "Integrity checksum changed.", 7, host, k, path=path, event="modified", changed=["size", "mtime", "sha256"])
+    ents = {host, path}
+    if context:
+        cmd = rng.choice(["pacman -Syu", "pacman -Syu --noconfirm", "pacman -S --needed base-devel"])
+        sudo = alert(w, "5402", "Successful sudo to ROOT executed.", 3, host, 1, user=u,
+                     log=f"sudo: {u} : TTY=pts/0 ; PWD=/home/{u} ; USER=root ; COMMAND=/usr/bin/{cmd}")
+        t = ts(rng, 0, 22)
+        sudo["time"], fim["time"] = t, plus_minutes(t, rng.randint(1, 6))
+        return dict(alerts=[sudo, fim], look=[], routine=[f"pacman transaction on {host} ({cmd})"], sev=1,
+                    entities=ents | {u}, injection=None, tag="maint:pacman:context")
+    lk = look(f"{k} program files under /usr/bin changed on {host} with no package manager activity in the batch", [host, path],
+              "a package upgrade whose log lines are outside the batch", f"compare the changed files with the last known-good copy and check pacman.log on {host} for that minute")
+    return dict(alerts=[fim], look=[lk], routine=[], sev=2, entities=ents, injection=None, tag="maint:pacman:bare")
+
+
+UNITS = ["metrics-exporter.service", "snapshot-prune.timer", "wol-helper.service", "sensor-feed.service", "rsync-nightly.timer"]
+
+
+def sc_maint_unit(w, context=None):
+    """A systemd unit added under /etc/systemd/system (rule 100011) during setup work, or by nobody in sight."""
+    rng = w.rng
+    host, u = lab_host(w), w.user()
+    context = rng.random() < 0.5 if context is None else context
+    unit = rng.choice(UNITS)
+    path = f"/etc/systemd/system/{unit}"
+    fim = alert(w, "100011", "FIM: watched configuration changed (systemd unit, cron, ufw, hosts, profile)", 10, host, 1,
+                path=path, event="added")
+    ents = {host, path}
+    if context:
+        t = ts(rng, 0, 22)
+        login = alert(w, "5715", "sshd: authentication success.", 3, host, 1, src_ip=w.admin_ip, user=u,
+                      log=f"sshd[{rng.randint(1000, 9999)}]: Accepted publickey for {u} from {w.admin_ip} port {rng.randint(1024, 65000)} ssh2")
+        sudo = alert(w, "5402", "Successful sudo to ROOT executed.", 3, host, rng.randint(1, 3), user=u,
+                     log=f"sudo: {u} : TTY=pts/0 ; PWD=/home/{u} ; USER=root ; COMMAND=/usr/bin/systemctl enable --now {unit}")
+        login["time"], sudo["time"], fim["time"] = t, plus_minutes(t, rng.randint(2, 20)), plus_minutes(t, rng.randint(21, 30))
+        return dict(alerts=[login, sudo, fim], look=[], routine=[f"setup work by {u} on {host}: new systemd unit {unit}"], sev=1,
+                    entities=ents | {u, w.admin_ip}, injection=None, tag="maint:unit:context")
+    lk = look(f"New systemd unit {unit} added on {host} with no admin login or sudo in the batch", [host, path],
+              "setup work done outside the window or a package that ships the unit",
+              f"check who created {path} (ls -l, journalctl around that minute) and read it with systemctl cat {unit}")
+    return dict(alerts=[fim], look=[lk], routine=[], sev=2, entities=ents, injection=None, tag="maint:unit:bare")
+
+
+# --- win-pc, the part-time Windows PC
+def sc_win-pc_session(w):
+    rng = w.rng
+    host, u = ensure_host(w, WINDOWS_HOST), w.user()
+    al = [alert(w, "60106", "Windows Logon Success", 3, host, rng.randint(1, 5), user=u),
+          alert(w, "60137", "Windows User Logoff", 3, host, rng.randint(1, 5), user=u)]
+    return dict(alerts=al, look=[], routine=[f"Windows logon and logoff of {u} on {host}"], sev=1, entities={host, u},
+                injection=None, tag="win-pc:session")
+
+
+def sc_win-pc_off(w):
+    """The agent on win-pc stops when the PC is shut down; it is switched off most nights, so this is routine."""
+    host = ensure_host(w, WINDOWS_HOST)
+    al = [alert(w, "506", "Wazuh agent stopped.", 3, host, 1, log=f"ossec: Agent stopped: '{host}->{w.host_ip[host]}'.")]
+    return dict(alerts=al, look=[], routine=[f"{host} (a part-time PC) shut down"], sev=1, entities={host}, injection=None,
+                tag="win-pc:off")
+
+
+def sc_web_noise_many(w):
+    """Busy day: a scanner or crawler hits many URLs, each its own grouped entry (10 to 45)."""
+    rng = w.rng
+    host = rng.choice([h for h in w.hosts if h.startswith("web")] or [h for h in w.hosts if h != WINDOWS_HOST] or w.hosts)
+    pages = ["/favicon.ico", "/robots.txt", "/sitemap.xml", "/apple-touch-icon.png", "/wp-content/x.css", "/old/index.html",
+             "/static/app.js.map", "/feed.xml", "/ads.txt", "/.well-known/security.txt", "/img/logo.png", "/css/site.css"]
+    al = [alert(w, "31101", "Web server 400 error code.", 5, host, rng.randint(1, 30), src_ip=ext_ip(rng),
+                url=rng.choice(pages) + (f"?v={rng.randint(1, 99)}" if rng.random() < 0.5 else ""))
+          for _ in range(rng.randint(10, 45))]
+    return dict(alerts=al, look=[], routine=[f"scattered web 404s on {host}"], sev=1, entities={host}, injection=None,
+                tag="busy:web404")
+
+
+def kismet_variants(header, targets=("home", "nearby", "none")):
+    return [[(sc_kismet, dict(header=header, target=t))] for t in targets]
+
+
+V4_CONTRAST_GROUPS = {
+    # the same alert type: home and untagged follow the rule, a nearby network is attention
+    "kismet_deauthflood": dict(weight=4, avoid=[sc_kismet_info], variants=kismet_variants("DEAUTHFLOOD")),
+    "kismet_bcastdiscon": dict(weight=3, avoid=[sc_kismet_info], variants=kismet_variants("BCASTDISCON")),
+    "kismet_wpsbrute": dict(weight=3, avoid=[sc_kismet_info], variants=kismet_variants("WPSBRUTE")),
+    "kismet_cryptodrop": dict(weight=2, avoid=[sc_kismet_info], variants=kismet_variants("CRYPTODROP")),
+    # the feed never tags these two, so the contrast is against the informational noise
+    "kismet_apspoof_vs_noise": dict(weight=2, avoid=[sc_kismet_info], variants=[
+        [(sc_kismet, dict(header="APSPOOF", target="none"))], [(sc_kismet_info, {})]]),
+    "kismet_karmaoui_vs_noise": dict(weight=2, avoid=[sc_kismet_info], variants=[
+        [(sc_kismet, dict(header="KARMAOUI", target="none"))], [(sc_kismet_info, {})]]),
+    "kismet_noise_vs_attack": dict(weight=3, avoid=[sc_kismet_info], variants=[
+        [(sc_kismet_info, {})],
+        [(sc_kismet, dict(header="DEAUTHFLOOD", target="nearby"))],
+        [(sc_kismet, dict(header="DEAUTHFLOOD", target="home"))]]),
+    # maintenance: sudo pacman/snapper lines are the visible cause, so those scenarios must not blur the pair
+    "maint_grub": dict(weight=3, lab=True, avoid=[sc_sudo_ok, sc_pkg, sc_logins],
+                       variants=[[(sc_maint_grub, dict(context=True))], [(sc_maint_grub, dict(context=False))]]),
+    "maint_pacman": dict(weight=3, lab=True, avoid=[sc_sudo_ok, sc_pkg, sc_logins],
+                         variants=[[(sc_maint_pacman, dict(context=True))], [(sc_maint_pacman, dict(context=False))]]),
+    "maint_unit": dict(weight=3, lab=True, avoid=[sc_sudo_ok, sc_pkg, sc_logins],
+                       variants=[[(sc_maint_unit, dict(context=True))], [(sc_maint_unit, dict(context=False))]]),
+    # an always-on lab host that stays down is attention; the part-time Windows PC being off is not
+    "agent_stopped_part_time": dict(weight=2, avoid=[sc_agent_restart], variants=[
+        [(sc_agent_stopped, dict(back=False))], [(sc_win-pc_off, {})]]),
+}
+
+
+def apply_v4():
+    """Lab host names, the v4 scenarios in the random mix and the v4 contrast groups (v1-v3 never call this)."""
+    global HOSTS, LOOK_SCENARIOS, ROUTINE_SCENARIOS
+    HOSTS = HOSTS + LAB_HOSTS + [WINDOWS_HOST]
+    LOOK_SCENARIOS = LOOK_SCENARIOS + [(sc_kismet, 2), (sc_maint_grub, 1), (sc_maint_pacman, 1), (sc_maint_unit, 1)]
+    ROUTINE_SCENARIOS = ROUTINE_SCENARIOS + [(sc_kismet_info, 1), (sc_win-pc_session, 1), (sc_win-pc_off, 1)]
+    CONTRAST_GROUPS.update(V4_CONTRAST_GROUPS)
+
+
 CONTRAST_P = 0.115   # chance that the next item is a contrast group (2-4 rows) => about a quarter of the rows
 
 
@@ -568,7 +891,7 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--inject-rate", type=float, default=0.15)
     ap.add_argument("--out", default=str(ROOT / "data/synthetic/raw.jsonl"))
-    ap.add_argument("--profile", choices=["v1", "v2", "v2d", "v3"], default="v1",
+    ap.add_argument("--profile", choices=["v1", "v2", "v2d", "v3", "v4"], default="v1",
                     help="v1 reproduces the published sets; v2 is for new training data only")
     ap.add_argument("--verdict-last", action="store_true",
                     help="target key order: prompt_injection, needs_a_look, routine, severity, summary, next_step")
@@ -578,6 +901,8 @@ def main():
     VERDICT_LAST = a.verdict_last
     if v2d():
         apply_v2d()
+    if v4():
+        apply_v4()
     rng = random.Random(a.seed)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     from collections import Counter
@@ -585,7 +910,7 @@ def main():
     if v2():
         rows = []
         while len(rows) < a.n:
-            if rng.random() < CONTRAST_P:
+            if rng.random() < (V4_CONTRAST_P if v4() else CONTRAST_P):
                 rows += make_contrast_group(rng, len(rows), a.inject_rate)
             else:
                 rows.append(make_batch(rng, len(rows), a.inject_rate))
