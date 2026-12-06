@@ -20,22 +20,24 @@ configs:
 
 # Wazuh alert analyst, v4 training set
 
-Training set only (3,647 train + 186 val rows after CuratorKIT). Everything is synthetic: external
+Training set only (3,806 train + 194 val rows after CuratorKIT). Everything is synthetic: external
 addresses come from the RFC 5737 documentation ranges.
 
 Generated with `src/gen_alerts.py --profile v4 --seed 4401 --n 4000 --inject-rate 0.30 --out data/synthetic/train_v4_raw.jsonl`,
-then curated with `src/build_dataset.py data/curated_v4 --train data/synthetic/train_v4_raw.jsonl --max-tokens 8192 --keep-contrast`
-and `src/to_messages.py data/curated_v4`. Curation dropped 167 of 4,000 batches (145 near duplicates among the
-non-contrast rows, 22 exact duplicates among the contrast rows).
+then curated with `src/build_dataset.py data/curated_v4 --train data/synthetic/train_v4_raw.jsonl --max-tokens 8192 --dedup none --keep-contrast`
+and `src/to_messages.py data/curated_v4`. All 4,000 batches passed (schema, cleaning and secrets gates; no dedup).
 
-Two-pass curation: the generator emits contrast groups (2-4 batches with the same cast and filler that differ in one
-detail, tagged `meta.contrast_group`). MinHash at 0.9 treats those variants as near duplicates and broke up more than a
-third of the groups (Kismet groups worst), which removes exactly the contrast the groups exist to teach. So pass A
-(rows outside any group) uses the usual MinHash 0.9 dedup, pass B (contrast rows) uses exact dedup only and a split
-that keeps each group wholly in train or val; the outputs are concatenated (A then B, unshuffled) into `train/`, with
-counts in `train/MERGE.json`. 425 of 444 groups survive complete; the rest lost a row to exact dedup, which keys on
-the answer, so two batches with an identical target count as duplicates. Per-pass outputs are under `passes/`;
-`passes/old_single_pass` is the earlier single-pass run (3,378 train + 178 val).
+No dedup, on purpose: for SFT rows CuratorKIT's exact and MinHash dedup compare instruction + output, and the
+instruction is constant, so they compare only the ANSWER. On v4 that dropped 444 batches whose alerts differed but whose
+templated answers read alike (Kismet and routine days worst), and broke up more than a third of the contrast groups.
+Run on the batch text instead, MinHash 0.9 finds 0 near duplicates among the 4,000 inputs (checked 2026-12-06), and the
+generator's inputs are unique, so dedup only removed real training signal. Curation still runs in two passes
+(`--keep-contrast`): contrast groups (2-4 batches with the same cast and filler that differ in one detail, tagged
+`meta.contrast_group`) get a split that keeps each group wholly in train or val; all 444 groups are complete and none
+straddles. Outputs are concatenated (pass A other rows, then pass B contrast rows, unshuffled; the trainer shuffles)
+into `train/`, counts in `train/MERGE.json`, per-pass outputs under `passes/`. Leakage: 0 of the 450 v4 held-out
+inputs (data/holdout_v4) appear in train or val. Tokens (Qwen3 tokenizer, system + user + assistant): mean 1,392,
+p95 3,097, total 5.30M for train.
 
 What v4 adds:
 
