@@ -18,3 +18,18 @@ data/curated_holdout/
 results/rule_in/
 data/curated_v3/*_in.jsonl
 SUBMISSION_GUIDELINES.md
+# held-out scoring (TODO #29): per-batch outputs stay local until the set has been used for a decision
+results/*holdout*
+# Lakan v4 held-out set (2026-12-06): final scoring only, read-only like data/holdout/
+data/holdout_v4/
+data/curated_holdout_v4/
+data/holdout_v4_1/
+data/curated_holdout_v4_1/
+# Lakan v4 training data (2026-12-06): private, uses real lab host names; only the README is tracked
+data/curated_v4/*
+!data/curated_v4/README.md
+data/synthetic/train_v4_raw*.jsonl
+# Lakan v4.1 training data (2026-12-06): private, real lab host names; only the README is tracked
+data/curated_v4_1/*
+!data/curated_v4_1/README.md
+data/synthetic/train_v4_1_raw*.jsonl

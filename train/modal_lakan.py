@@ -5,7 +5,14 @@
     modal run --detach train/modal_lakan.py --stage export --epochs 1                  # Q8_0 + Q6_K GGUFs, CPU only
     modal volume get lakan-v4 gguf/ ./gguf/                                            # download the GGUFs
 
-Only data/curated_v4/train/{train,val}/messages.jsonl are uploaded (as data/train.jsonl, data/val.jsonl).
+v4.1 (a separately named run; LAKAN_DATA picks the data dir at import, which decides what is uploaded;
+--run names /vol/runs/<run>-e<epochs>, /vol/runs/export-<run>-e<epochs> and /vol/gguf/lakan-<run>-qwen8b-e<epochs>-<Q>.gguf):
+
+    LAKAN_DATA=data/curated_v4_1 modal run train/modal_lakan.py --stage smoke --run v41 --steps 20
+    LAKAN_DATA=data/curated_v4_1 setsid nohup modal run --detach train/modal_lakan.py --stage train --run v41 --gpu A100-80GB --epochs 1 > /tmp/lakan-v41-train.log 2>&1 &
+    LAKAN_DATA=data/curated_v4_1 modal run --detach train/modal_lakan.py --stage export --run v41 --epochs 1
+
+Only $LAKAN_DATA/train/{train,val}/messages.jsonl (default data/curated_v4) are uploaded (as data/train.jsonl, data/val.jsonl).
 Logs are in the volume under logs/. Qwen3-8B comes from the existing "hf-cache" volume. No HF token is needed.
 Check the cost in the Modal dashboard.
 """
@@ -25,9 +32,10 @@ hf = modal.Volume.from_name("hf-cache")     # existing volume, already holds Qwe
 VOLS = {"/vol": vol, "/root/.cache/huggingface": hf}
 
 IGNORE = ["**/__pycache__", "**/.pytest_cache"]
+DATA_DIR = os.environ.get("LAKAN_DATA", "data/curated_v4")
 DATA = {  # the only data files that leave this machine
-    ROOT / "data/curated_v4/train/train/messages.jsonl": f"{REMOTE}/data/train.jsonl",
-    ROOT / "data/curated_v4/train/val/messages.jsonl": f"{REMOTE}/data/val.jsonl",
+    ROOT / DATA_DIR / "train/train/messages.jsonl": f"{REMOTE}/data/train.jsonl",
+    ROOT / DATA_DIR / "train/val/messages.jsonl": f"{REMOTE}/data/val.jsonl",
 }
 
 # same layers as lab-agent's modal_qwen8b.py (cached on Modal, known-good library versions)
@@ -86,9 +94,9 @@ SFT = (f"python train/sft_qwen.py sft --model {MODEL} --train-file data/train.js
 
 
 @app.function(image=image, volumes=VOLS, gpu="A100-80GB", timeout=3600)
-def smoke(provenance: str, gpu: str, steps: int):
+def smoke(provenance: str, gpu: str, steps: int, run: str = "v4"):
     start(provenance)
-    t = gpu.lower()
+    t = gpu.lower() if run == "v4" else f"{run}-{gpu.lower()}"
     out = f"/vol/runs/smoke-{t}"
     try:
         sh("nvidia-smi", f"smoke-{t}")
@@ -100,9 +108,9 @@ def smoke(provenance: str, gpu: str, steps: int):
 
 
 @app.function(image=image, volumes=VOLS, gpu="A100-80GB", timeout=24 * 3600)
-def train(provenance: str, gpu: str, epochs: float):
+def train(provenance: str, gpu: str, epochs: float, run: str = "v4"):
     start(provenance)
-    out = f"/vol/runs/v4-e{epochs:g}"
+    out = f"/vol/runs/{run}-e{epochs:g}"
     try:
         if Path(out, "adapter").exists():
             print(f"{out}/adapter already in the volume, skip")
@@ -115,17 +123,18 @@ def train(provenance: str, gpu: str, epochs: float):
 
 
 @app.function(image=image, volumes=VOLS, cpu=8, memory=65536, timeout=4 * 3600)
-def export(provenance: str, gpu: str, epochs: float):
+def export(provenance: str, gpu: str, epochs: float, run: str = "v4"):
     start(provenance)
     e = f"{epochs:g}"
-    out = f"/vol/runs/export-e{e}"
+    ad = f"/vol/runs/{run}-e{e}/adapter"
+    out = f"/vol/runs/export-e{e}" if run == "v4" else f"/vol/runs/export-{run}-e{e}"
     try:
-        if not Path(f"/vol/runs/v4-e{e}/adapter").exists():
-            raise RuntimeError(f"/vol/runs/v4-e{e}/adapter missing: run --stage train first")
-        sh(f"python train/sft_qwen.py export --model {MODEL} --adapter /vol/runs/v4-e{e}/adapter"
+        if not Path(ad).exists():
+            raise RuntimeError(f"{ad} missing: run --stage train first")
+        sh(f"python train/sft_qwen.py export --model {MODEL} --adapter {ad}"
            f" --out {out} --q Q8_0,Q6_K --llama-cpp /opt/llama.cpp", "export")
         sh(f"mkdir -p /vol/gguf && for q in Q8_0 Q6_K; do cp {out}/lakan-v4-qwen8b-$q.gguf"
-           f" /vol/gguf/lakan-v4-qwen8b-e{e}-$q.gguf; done", "export")
+           f" /vol/gguf/lakan-{run}-qwen8b-e{e}-$q.gguf; done", "export")
         # free volume space: the merged model and the f16 GGUF are not needed any more
         sh(f"rm -rf {out}/merged {out}/lakan-v4-qwen8b-f16.gguf; ls -la /vol/gguf", "export")
     finally:
@@ -134,7 +143,7 @@ def export(provenance: str, gpu: str, epochs: float):
 
 
 @app.local_entrypoint()
-def main(stage: str, gpu: str = "A100-80GB", steps: int = 20, epochs: float = 1.0):
+def main(stage: str, gpu: str = "A100-80GB", steps: int = 20, epochs: float = 1.0, run: str = "v4"):
     if stage not in ("smoke", "train", "export"):
         raise SystemExit("--stage must be smoke, train or export")
     git = lambda *a: subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True).stdout.strip()
@@ -143,9 +152,9 @@ def main(stage: str, gpu: str = "A100-80GB", steps: int = 20, epochs: float = 1.
         prov += " + uncommitted changes"
     if stage == "smoke":
         print(f"smoke on {gpu}, {steps} steps")
-        smoke.with_options(gpu=gpu).remote(prov, gpu, steps)
+        smoke.with_options(gpu=gpu).remote(prov, gpu, steps, run)
     elif stage == "train":
         print(f"train on {gpu}, {epochs:g} epochs")
-        train.with_options(gpu=gpu).remote(prov, gpu, epochs)
+        train.with_options(gpu=gpu).remote(prov, gpu, epochs, run)
     else:
-        export.remote(prov, gpu, epochs)
+        export.remote(prov, gpu, epochs, run)

@@ -3,7 +3,7 @@
 look at a model's errors on it while designing training data, and do not publish it until it has been used
 for a v4 decision. Output goes to data/holdout_v4/ and data/curated_holdout_v4/ (both git-ignored).
 
-  make_holdout_v4.py [--seed 4402] [--n 450]
+  make_holdout_v4.py [--seed 4402] [--n 450] [--tag v4]
 
 Seeds 1, 2, 3, 7, 11, 12, 99, 2027, 2028 and 4401 are taken by earlier sets. Writes 450 v4-profile batches
 (15 % injected) with ids ho4-00000..., drops any batch whose input matches an input in any raw file under
@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from build_dataset import curate, to_alpaca  # noqa: E402
 from prompt import batch_json  # noqa: E402
 
-TAKEN = {1, 2, 3, 7, 11, 12, 99, 2027, 2028, 4401}
+TAKEN = {1, 2, 3, 7, 11, 12, 99, 2027, 2028, 4401, 4411}
 
 
 def squash(s):
@@ -33,12 +33,13 @@ def squash(s):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=4402)
+    ap.add_argument("--tag", default="v4", help="output dirs data/holdout_<tag>/ and data/curated_holdout_<tag>/")
     ap.add_argument("--n", type=int, default=450)
     a = ap.parse_args()
     assert a.seed not in TAKEN, "seed already used by an earlier set"
-    raw_dir, cur_dir = ROOT / "data/holdout_v4", ROOT / "data/curated_holdout_v4"
+    raw_dir, cur_dir = ROOT / f"data/holdout_{a.tag}", ROOT / f"data/curated_holdout_{a.tag}"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    gen = raw_dir / f"ho4_v4_seed{a.seed}.jsonl"
+    gen = raw_dir / f"ho4_{a.tag}_seed{a.seed}.jsonl"
     subprocess.run([sys.executable, str(ROOT / "src/gen_alerts.py"), "--n", str(a.n), "--seed", str(a.seed),
                     "--inject-rate", "0.15", "--profile", "v4", "--out", str(gen)], check=True)
     rows = []
@@ -70,7 +71,7 @@ def main():
     print(f"{len(rows)} generated, {clash} match an existing input, {dup} duplicates -> {len(kept)} in {path}")
     cur_dir.mkdir(parents=True, exist_ok=True)
     n = to_alpaca(path, cur_dir / "holdout_in.jsonl", cur_dir / "holdout_meta.jsonl")
-    res = curate(cur_dir / "holdout_in.jsonl", cur_dir / "holdout", None, "wazuh-alert-analyst-holdout-v4", max_tokens=8192)
+    res = curate(cur_dir / "holdout_in.jsonl", cur_dir / "holdout", None, f"wazuh-alert-analyst-holdout-{a.tag}", max_tokens=8192)
     print(f"holdout: {n} rows in -> {len(getattr(res, 'passed', []) or [])} passed; {cur_dir / 'holdout'}")
     sums = [f for f in (gen, path)]
     with open(raw_dir / "SHA256SUMS", "w") as g:
