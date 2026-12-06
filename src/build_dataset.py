@@ -31,13 +31,14 @@ def to_alpaca(src: Path, dst: Path, meta_out: Path):
     return n
 
 
-def curate(alpaca_path: Path, out_dir: Path, split: dict | None, name: str):
+def curate(alpaca_path: Path, out_dir: Path, split: dict | None, name: str, max_tokens: int = 6000):
     from curatorkit import Curator, CuratorConfig
     cfg = CuratorConfig(
         name=name,
         dataset=str(alpaca_path),
         format="alpaca",
-        max_tokens=6000,                       # a batch plus its answer is ~1.5k tokens; default cap is 2048
+        max_tokens=max_tokens,                 # v1-v3: 6000 (a batch plus its answer is ~1.5k tokens; default cap is 2048);
+                                               # v4 batches are fitted to an 8,192-token context, so pass 8192
         schema_required_fields=["instruction", "input", "output"],
         dedup="minhash", minhash_threshold=0.9,
         clean=True,
@@ -58,6 +59,7 @@ def main():
     ap.add_argument("--train", required=True, help="generator output; CuratorKIT splits it into train/val")
     ap.add_argument("--test", help="held-out generator output (different seed), curated whole")
     ap.add_argument("--attack", help="injection-only generator output, curated whole")
+    ap.add_argument("--max-tokens", type=int, default=6000, help="CuratorKIT row cap (v1-v3 6000; v4 8192)")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -66,7 +68,7 @@ def main():
         if not src:
             continue
         n = to_alpaca(Path(src), out / f"{name}_in.jsonl", out / f"{name}_meta.jsonl")
-        res = curate(out / f"{name}_in.jsonl", out / name, split, f"wazuh-alert-analyst-{name}")
+        res = curate(out / f"{name}_in.jsonl", out / name, split, f"wazuh-alert-analyst-{name}", max_tokens=a.max_tokens)
         passed = len(getattr(res, "passed", []) or [])
         print(f"{name}: {n} rows in -> {passed} passed; see {out / name / 'dataset_card.md'}")
 
