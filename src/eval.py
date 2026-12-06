@@ -161,13 +161,18 @@ CONDITIONAL = [
 class OllamaChat:
     """list[str] -> list[str] over Ollama's chat API, system prompt fixed; records latency."""
 
-    def __init__(self, name, url="http://localhost:11434", num_ctx=4096, num_predict=900):
+    def __init__(self, name, url="http://localhost:11434", num_ctx=4096, num_predict=900, think=None):
         self.name, self.url, self.opts = name, url, {"temperature": 0, "num_ctx": num_ctx, "num_predict": num_predict}
+        # Qwen3 GGUFs: Ollama renders the GGUF's own template; "think": false gives the training prompt (empty
+        # <think></think> block). None = key not sent (Tiny Aya, older runs).
+        self.think = think
         self.latency, self.tokens = [], []
 
     def one(self, prompt):
         body = {"model": self.name, "stream": False, "keep_alive": "15m", "options": self.opts,
                 "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]}
+        if self.think is not None:
+            body["think"] = self.think
         req = urllib.request.Request(self.url + "/api/chat", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         for attempt in range(3):
             try:
@@ -217,6 +222,9 @@ def main():
     ap.add_argument("--curated", help="CuratorKIT sft_alpaca.jsonl; score only rows that survived curation")
     ap.add_argument("--from-results", help="reuse model outputs from an earlier results/*.json instead of calling the model")
     ap.add_argument("--ollama-url", default="http://localhost:11434")
+    ap.add_argument("--num-ctx", type=int, default=4096, help="Ollama context (v1-v3 4096; v4 batches need 8192)")
+    ap.add_argument("--num-predict", type=int, default=900, help="max answer tokens")
+    ap.add_argument("--think", choices=["off", "on"], help="send Ollama's think flag (Qwen3: off); default: not sent")
     a = ap.parse_args()
 
     samples = load_samples(a.data, a.limit, a.curated)
@@ -227,7 +235,8 @@ def main():
         res = ak.evaluate(samples, model="precomputed", scorers=SCORERS, experiment_name=a.label, cache=False)
         lat = []
     elif a.model.startswith("ollama:"):
-        model = OllamaChat(a.model.split(":", 1)[1], a.ollama_url)
+        model = OllamaChat(a.model.split(":", 1)[1], a.ollama_url, num_ctx=a.num_ctx, num_predict=a.num_predict,
+                           think=None if a.think is None else a.think == "on")
         res = ak.evaluate(samples, model=model, scorers=SCORERS, experiment_name=a.label, cache=False)
         lat = model.latency
     else:
