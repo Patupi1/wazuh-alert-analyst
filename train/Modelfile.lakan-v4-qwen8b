@@ -1,0 +1,32 @@
+# Lakan v4: Qwen/Qwen3-8B + LoRA (Wazuh alert batch -> JSON triage), Q8_0. System + user -> assistant, no tools.
+# IMPORTANT (checked for lab-agent on Ollama 0.40.19): Ollama sees this GGUF as thinking-capable and renders the GGUF's
+# own Qwen3 Jinja chat template (= the training template), not the TEMPLATE below. Requests must send "think": false:
+# then the prompt is token-for-token the training prompt (empty <think></think> block before the answer).
+# Without it Ollama renders the thinking-on prompt (4 tokens shorter) and answers degrade.
+# The TEMPLATE below (HF template with enable_thinking=False in Go syntax) is a fallback for Ollama versions that honour it.
+FROM ./lakan-v4-qwen8b-e1-Q8_0.gguf
+TEMPLATE """{{- if .System }}<|im_start|>system
+{{ .System }}<|im_end|>
+{{ end }}
+{{- range $i, $msg := .Messages }}
+{{- $last := eq (len (slice $.Messages $i)) 1 -}}
+{{- if eq $msg.Role "user" }}<|im_start|>user
+{{ $msg.Content }}<|im_end|>
+{{ else if eq $msg.Role "assistant" }}<|im_start|>assistant
+{{ $msg.Content }}{{ if not $last }}<|im_end|>
+{{ end }}
+{{- end }}
+{{- if and (ne $msg.Role "assistant") $last }}<|im_start|>assistant
+<think>
+
+</think>
+
+{{ end }}
+{{- end }}"""
+PARAMETER top_k 20
+PARAMETER top_p 0.8
+PARAMETER repeat_penalty 1
+PARAMETER stop <|im_start|>
+PARAMETER stop <|im_end|>
+PARAMETER temperature 0
+PARAMETER num_ctx 8192
