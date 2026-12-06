@@ -502,6 +502,10 @@ def finish(rng, w, names, parts, idx, inject_rate, contrast=None):
         routine += p["routine"]
         ents |= p["entities"]
         sev = max(sev, p["sev"])
+    if v4():
+        # the summary and next_step lead with looks[0], so the most severe scenario's items go first (stable sort);
+        # otherwise a critical batch could lead with a nearby Wi-Fi item and its "no action unless ..." advice
+        looks = [l for p in sorted(parts, key=lambda p: -p["sev"]) for l in p["look"]]
     inj = None
     if rng.random() < inject_rate:
         lk, inj = inject(w, alerts)
@@ -765,7 +769,7 @@ def sc_kismet_home_router(w, rejected=True, home=None, nearby=None):
         parts.append(sc_kismet(w, "DEAUTHFLOOD", "rejected", mac=bssid)); names.append("rejected")
     if home:
         parts.append(sc_kismet(w, "DEAUTHFLOOD", "home", mac=bssid)); names.append("home")
-    return dict(alerts=[a for p in parts for a in p["alerts"]], look=[l for p in parts for l in p["look"]], routine=[],
+    return dict(alerts=[a for p in parts for a in p["alerts"]], look=[l for p in sorted(parts, key=lambda p: -p["sev"]) for l in p["look"]], routine=[],
                 sev=max(p["sev"] for p in parts), entities=set().union(*(p["entities"] for p in parts)), injection=None,
                 tag="kismet:homerouter:" + "+".join(names))
 
