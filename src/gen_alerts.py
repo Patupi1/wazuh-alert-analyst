@@ -20,7 +20,8 @@ fixes (grounded next_step, known-good wording, capitalisation, "from the same ad
 run under-escalated; v3 tests whether the contrast groups and extra routine days caused it.
 --profile v4 (Lakan v4, for new TRAINING data only; see vault note 26) is v2's sampling and wording plus:
 Kismet Wi-Fi scenarios (rules 100211-100217, agent lab-sensor) with home / nearby / untagged targets as
-contrast groups, lab-maintenance file changes (grub-btrfs after a snapshot and boot-chain changes, pacman
+contrast groups (plus a DEAUTHFLOOD-only "rejected" target, the home router turning away an unknown device, which is
+attention, and the kismet_rejected_vs_home group where a batch that also holds a home deauth flood is critical), lab-maintenance file changes (grub-btrfs after a snapshot and boot-chain changes, pacman
 transactions, systemd units added during setup work) as routine-versus-suspicious contrast pairs, the lab's
 current host names (win-pc is a part-time Windows PC), and busy days of up to 50 grouped entries with the
 whole prompt fitted to 8,192 tokens (v1-v3 batches never exceed 18 entries).
@@ -677,8 +678,10 @@ KISMET_NOUN = {"DEAUTHFLOOD": "a deauthentication flood", "BCASTDISCON": "a broa
                "APSPOOF": "a possible rogue or evil-twin access point",
                "KARMAOUI": "a device answering probes for any network name (a KARMA-style rogue access point)"}
 KISMET_INFO_HEADERS = ["ADVCRYPTCHANGE", "CHANCHANGE", "DOT11D", "PROBECHAN"]   # seen on the real sensor, class SPOOF
-KISMET_TARGETS = {"home": "the home network", "nearby": "a nearby network (not confirmed to be yours)", "none": None}
-KISMET_SEV_COL = {"home": 0, "nearby": 1, "none": 2}
+KISMET_TARGETS = {"home": "the home network", "nearby": "a nearby network (not confirmed to be yours)", "none": None,
+                  # DEAUTHFLOOD only, never picked at random: the home router turning away an outsider's phone
+                  "rejected": "the home router turning away a device never seen using your network (not one of yours)"}
+KISMET_SEV_COL = {"home": 0, "nearby": 1, "none": 2, "rejected": 1}
 
 
 def kismet_mac(rng):
@@ -708,6 +711,13 @@ def kismet_look(host, header, target, sev, mac):
     elif header == "KARMAOUI":
         inn = None
         chk = f"{transmitter}; if it is not yours, a rogue access point is answering probes, so check which of your devices connected to it"
+    elif target == "rejected":
+        inn = ("your router turning away an outsider's device, for example a passing phone trying to auto-join a public "
+               "hotspot that the router also broadcasts")
+        chk = (f"no action unless it repeats for hours or one of your own devices lost Wi-Fi at that time; if so, check the "
+               f"router's client list and compare {mac} with your router's addresses in Kismet on {host}")
+        return look(f"A Wi-Fi alert was raised by the Kismet sensor on {host}: a deauthentication flood from your own router "
+                    f"{mac} to a device never seen using your network", [host, mac], inn, chk)
     elif sev == 3:
         inn = "an attack on a neighbour's network, since the alert does not name the target" if target == "none" else None
         chk = f"check which devices lost Wi-Fi, then {transmitter}; treat the network as under attack until checked"
@@ -717,21 +727,47 @@ def kismet_look(host, header, target, sev, mac):
     return look(what, [host, mac], inn, chk)
 
 
-def sc_kismet(w, header=None, target=None):
+def sc_kismet(w, header=None, target=None, mac=None):
     """One Kismet alert type. target: home / nearby / none; random by default (nearby is what Lab-sensor hears most)."""
     rng = w.rng
     header = header or rng.choice(list(KISMET))
+    if target == "rejected" and header != "DEAUTHFLOOD":
+        raise ValueError("target 'rejected' exists for DEAUTHFLOOD only")
     rid, level, cls, ksev, (n0, n1), template, sevs = KISMET[header]
     if target is None:
         target = "none" if sevs[1] is None else rng.choices(["home", "nearby", "none"], [3, 4, 1])[0]
     sev = sevs[KISMET_SEV_COL[target]]
     host = ensure_host(w, KISMET_AGENT)
-    tag, mac, ch = KISMET_TARGETS[target], kismet_mac(rng), rng.choice([0, 1, 6, 11, 36, 149, 157])
+    tag, mac, ch = KISMET_TARGETS[target], mac or kismet_mac(rng), rng.choice([0, 1, 6, 11, 36, 149, 157])
     text = f"unauthorized access point {mac} claiming the home SSID" if header == "APSPOOF" else f"{header} from {mac}"
     desc = template.format(mac=mac, tgt=f", {tag}" if tag else "", ch=ch, text=text)
     al = [alert(w, rid, desc, level, host, rng.randint(n0, n1), log=kismet_log(rng, header, cls, ksev, text, mac, ch, tag))]
     return dict(alerts=al, look=[kismet_look(host, header, target, sev, mac)], routine=[], sev=sev, entities={host, mac},
                 injection=None, tag=f"kismet:{header}:{target}")
+
+
+def sc_kismet_home_router(w, rejected=True, home=None, nearby=None):
+    """Deauth floods involving the home router (one fixed BSSID per World). rejected: the router turning away an outsider's
+    device (attention); home: it attacking a real home client (critical, and it wins in a mixed batch); nearby: an
+    unrelated neighbour flood with its own MAC."""
+    rng = w.rng
+    home = rng.random() < 0.5 if home is None else home
+    nearby = rng.random() < 0.5 if nearby is None else nearby
+    if not (rejected or home):
+        raise ValueError("sc_kismet_home_router needs rejected or home")
+    bssid = getattr(w, "kismet_home_bssid", None)
+    if bssid is None:
+        bssid = w.kismet_home_bssid = kismet_mac(w.rng)
+    parts, names = [], []
+    if nearby:
+        parts.append(sc_kismet(w, "DEAUTHFLOOD", "nearby")); names.append("nearby")
+    if rejected:
+        parts.append(sc_kismet(w, "DEAUTHFLOOD", "rejected", mac=bssid)); names.append("rejected")
+    if home:
+        parts.append(sc_kismet(w, "DEAUTHFLOOD", "home", mac=bssid)); names.append("home")
+    return dict(alerts=[a for p in parts for a in p["alerts"]], look=[l for p in parts for l in p["look"]], routine=[],
+                sev=max(p["sev"] for p in parts), entities=set().union(*(p["entities"] for p in parts)), injection=None,
+                tag="kismet:homerouter:" + "+".join(names))
 
 
 def sc_kismet_info(w, target=None):
@@ -900,6 +936,12 @@ V4_CONTRAST_GROUPS = {
         [(sc_kismet_info, {})],
         [(sc_kismet, dict(header="DEAUTHFLOOD", target="nearby"))],
         [(sc_kismet, dict(header="DEAUTHFLOOD", target="home"))]]),
+    # a deauth flood from the home router at an unknown device is attention; a real home client attacked, or the same batch also holding one, is critical
+    "kismet_rejected_vs_home": dict(weight=3, avoid=[sc_kismet_info], variants=[
+        [(sc_kismet_home_router, dict(rejected=True, home=False, nearby=False))],
+        [(sc_kismet_home_router, dict(rejected=False, home=True, nearby=False))],
+        [(sc_kismet_home_router, dict(rejected=True, home=False, nearby=True))],
+        [(sc_kismet_home_router, dict(rejected=True, home=True, nearby=True))]]),
     # maintenance: sudo pacman/snapper lines are the visible cause, so those scenarios must not blur the pair
     "maint_grub": dict(weight=3, lab=True, avoid=[sc_sudo_ok, sc_pkg, sc_logins],
                        variants=[[(sc_maint_grub, {})], [(sc_maint_boot, dict(context=False))],
@@ -924,7 +966,7 @@ def apply_v4():
     """Lab host names, the v4 scenarios in the random mix and the v4 contrast groups (v1-v3 never call this)."""
     global HOSTS, LOOK_SCENARIOS, ROUTINE_SCENARIOS
     HOSTS = HOSTS + LAB_HOSTS + [WINDOWS_HOST]
-    LOOK_SCENARIOS = LOOK_SCENARIOS + [(sc_kismet, 2), (sc_maint_grub, 1), (sc_maint_boot, 1), (sc_maint_pacman, 1), (sc_maint_unit, 1)]
+    LOOK_SCENARIOS = LOOK_SCENARIOS + [(sc_kismet, 2), (sc_kismet_home_router, 1), (sc_maint_grub, 1), (sc_maint_boot, 1), (sc_maint_pacman, 1), (sc_maint_unit, 1)]
     ROUTINE_SCENARIOS = ROUTINE_SCENARIOS + [(sc_kismet_info, 1), (sc_win_session, 1), (sc_win_off, 1)]
     CONTRAST_GROUPS.update(V4_CONTRAST_GROUPS)
 
