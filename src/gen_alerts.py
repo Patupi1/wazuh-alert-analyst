@@ -591,6 +591,9 @@ def make_contrast_group(rng, idx, inject_rate):
         parts += [f(w) for f in filler]
         out.append(finish(rng, w, [f.__name__[3:] for f, _ in variant] + [f.__name__[3:] for f in filler],
                           parts, idx + i, inject_rate, contrast=name))
+    if v4():   # lets curation keep a group whole (dedup, train/val split); v1-v3 output is unchanged
+        for r in out:
+            r["meta"]["contrast_group"] = f"cg-{idx:05d}"
     return out
 
 
