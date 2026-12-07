@@ -27,8 +27,11 @@ for k, v in sorted(r["headline"].items()):
 PY
 }
 L="$label-$HL"
+# outage: wake Lab-compute via lab-a (WoL) at the start and every 5 min; EVAL_WAKE_CMD="" turns it off
+WAKE_CMD=${EVAL_WAKE_CMD-ssh lab-a ~/compute/wake-lab-compute}
+WAKE=(); [ -n "$WAKE_CMD" ] && WAKE=(--wake-cmd "$WAKE_CMD")
 echo "$(date '+%F %T') start $L ($model at $url, ${E[*]})" >>"$LOG"
-python src/eval.py --data "$RAW" --model "ollama:$model" --ollama-url "$url" --label "$L" "${E[@]}" >>"$LOG" 2>&1 || { rc=$?; echo "raw eval failed (exit $rc), see $LOG; partial answers are kept in results/$L.partial.jsonl - rerun the same command to resume"; exit 1; }
+python src/eval.py --data "$RAW" --model "ollama:$model" --ollama-url "$url" --label "$L" "${E[@]}" "${WAKE[@]}" >>"$LOG" 2>&1 || { rc=$?; echo "raw eval failed (exit $rc), see $LOG; partial answers are kept in results/$L.partial.jsonl - rerun the same command to resume"; exit 1; }
 python src/eval.py --data "$RAW" --curated "$CUR" --model "ollama:$model" --ollama-url "$url" --from-results "results/$L.json" --label "$L-curated" "${E[@]}" >>"$LOG" 2>&1 \
   && python -I scripts/apply_rule.py "results/$L.json" "$RAW" "results/rule_in/$label-rule-$HL-in.json" >>"$LOG" 2>&1 \
   && python src/eval.py --data "$RAW" --curated "$CUR" --model "ollama:$model" --ollama-url "$url" --from-results "results/rule_in/$label-rule-$HL-in.json" --label "$label-rule-$HL-curated" "${E[@]}" >>"$LOG" 2>&1 \
