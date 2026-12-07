@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from build_dataset import curate, to_alpaca  # noqa: E402
 from prompt import batch_json  # noqa: E402
 
-TAKEN = {1, 2, 3, 7, 11, 12, 99, 2027, 2028, 4401, 4411}
+TAKEN = {1, 2, 3, 7, 11, 12, 99, 2027, 2028, 4401, 4411, 4421}
 
 
 def squash(s):

@@ -33,3 +33,6 @@ data/synthetic/train_v4_raw*.jsonl
 data/curated_v4_1/*
 !data/curated_v4_1/README.md
 data/synthetic/train_v4_1_raw*.jsonl
+data/curated_v4_2/*
+!data/curated_v4_2/README.md
+data/synthetic/train_v4_2_raw*.jsonl

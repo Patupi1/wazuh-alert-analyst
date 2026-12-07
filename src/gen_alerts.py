@@ -105,6 +105,12 @@ V4_CONTEXT = 8192            # tokens for system prompt + batch + answer
 V4_ANSWER_TOKENS = 900       # reserved for the JSON answer (the deployed num_predict)
 V4_INJECT_TOKENS = 150       # head-room for one planted-injection entry added after fitting
 V4_BUSY_P = 0.15             # chance of a busy day (many web 404 entries on top of the usual scenarios)
+V4_SURI_OLD_P = 0.20         # v4.2: chance that a Suricata part uses the old field style (signature, severity, dst_ip)
+V4_OLD_ORDER_P = 0.20        # v4.2: chance that a batch uses the pre-v4.1 key order
+V4_INFO_LOG_P = 0.25         # v4.2: chance that the 100214 entries of a batch carry a log line
+V4_STORM_1H_P = 0.85         # v4.2: chance that a Kismet storm batch is a one-hour window (else a 24-hour spread)
+V4_STORM_HONEYPOT_P = 0.3    # v4.2: a storm batch also holds a honeypot part
+V4_STORM_SURI_P = 0.3        # v4.2: a storm batch also holds a low-severity Suricata entry from another host
 V4_HONEYPOT_P = 0.20         # chance that a (non-contrast) batch also holds a honeypot scenario
 V4_CONTRAST_P = 0.15         # v4 adds many contrast families, so a few more groups than v2's 0.115
 LAB_HOSTS = ["lab-a", "lab-b", "lab-c", "lab-sensor", "lab-compute"]   # Linux hosts of the lab (names only; addresses stay invented)
@@ -382,6 +388,16 @@ def sc_suricata(w, sig_sev=None):
     dest = w.host_ip[host]
     outbound = "Outbound" in sig or "DNS" in sig or "TOR" in sig
     src, dst = (dest, ip) if outbound else (ip, dest)
+    if v4() and rng.random() < V4_SURI_OLD_P:   # v4.2: older field style (batches from before the signature was rendered)
+        al = [alert(w, "86601", f"Suricata: Alert - {sig}", 3, host, rng.randint(1, 12), src_ip=src, dst_ip=dst,
+                    signature=sig, severity=sev)]
+        ents = {host, ip, sig}
+        if sev == 3:
+            return dict(alerts=al, look=[], routine=[f"low-severity Suricata protocol and policy alerts ({sig})"], sev=1, entities=ents, injection=None)
+        lk = look(f"Suricata alert on {host}: {sig} ({'to' if outbound else 'from'} {ip})", list(ents), "a scanner" if "SCAN" in sig else None,
+                  f"look at the matching eve.json entries for {ip} and what process on {host} opened the connection" if outbound else
+                  f"check whether {ip} reached anything on {host} and block it if the scan continues")
+        return dict(alerts=al, look=[lk], routine=[], sev=3 if sev == 1 else 2, entities=ents, injection=None)
     if v4():   # the real alert shows only the rendered signature, and often no address
         shown = rng.random() < 0.7
         al = [alert(w, "86601", f"Suricata: Alert - {sig}", 3, host, rng.randint(1, 12), src_ip=src if shown else None)]
@@ -568,8 +584,23 @@ def make_batch(rng, idx, inject_rate):
         chosen.append(sc_web_noise_many)
     if v4() and rng.random() < V4_HONEYPOT_P:
         chosen.append(rng.choice([sc_cowrie, sc_galah]))
+    if v4() and sc_kismet_storm in chosen:   # real Wi-Fi windows carry neighbours from other hosts
+        if rng.random() < V4_STORM_HONEYPOT_P and sc_cowrie not in chosen and sc_galah not in chosen:
+            chosen.append(rng.choice([sc_cowrie, sc_galah]))
+        if rng.random() < V4_STORM_SURI_P and sc_suricata not in chosen:
+            chosen.append(sc_suricata_other)
     parts = [f(w) for f in chosen]
     return finish(rng, w, [f.__name__[3:] for f in chosen], parts, idx, inject_rate)
+
+
+def sc_suricata_other(w):
+    """v4.2: a low-severity Suricata entry from a host other than the Kismet sensor."""
+    others = [h for h in w.hosts if h not in (KISMET_AGENT, WINDOWS_HOST)]
+    w.pin = w.rng.choice(others) if others else ensure_host(w, w.rng.choice([h for h in LAB_HOSTS if h != KISMET_AGENT]))
+    try:
+        return sc_suricata(w, sig_sev=3)
+    finally:
+        w.pin = None
 
 
 def batch_input(w, alerts):
@@ -609,9 +640,21 @@ def finish(rng, w, names, parts, idx, inject_rate, contrast=None):
     looks.sort(key=lambda l: 0 if "prompt injection" in l["what"] else 1)
     alerts.sort(key=lambda a: a["time"])
     if v4():
-        w.window_hours = 24 if rng.random() < 0.7 else 1
+        storm = "kismet_storm" in names
+        w.window_hours = (1 if rng.random() < V4_STORM_1H_P else 24) if storm else (24 if rng.random() < 0.7 else 1)
         if w.window_hours == 1:
             compress_times(rng, alerts)
+        if rng.random() < V4_INFO_LOG_P:
+            for a in alerts:
+                if a["rule"] == "100214" and "log" not in a:
+                    h = a["description"].split()[1]
+                    mac = kismet_mac(rng)
+                    a["log"] = kismet_log(rng, h, "SPOOF", rng.choice([5, 10, 15]), f"{h} event seen on {mac}", mac,
+                                          kismet_channel(rng), rng.choice([None, KISMET_TARGETS["home"], KISMET_TARGETS["nearby"]]))
+        if rng.random() < V4_OLD_ORDER_P:   # the pre-v4.1 key order
+            for i, a in enumerate(alerts):
+                head = ("time", "agent", "rule", "level", "description", "n")
+                alerts[i] = {**{k: a[k] for k in head}, **{k: v for k, v in a.items() if k not in head}}
     routine = list(dict.fromkeys(routine))
     inp = batch_input(w, alerts)
     target = {"severity": SEVERITIES[sev], "prompt_injection": inj is not None,
@@ -921,6 +964,38 @@ def with_polling(w, part, host, p=0.5):
             "entities": part["entities"] | {ip}}
 
 
+KISMET_SHORT = {"DEAUTHFLOOD": "a deauthentication flood", "BCASTDISCON": "a broadcast disconnect",
+                "WPSBRUTE": "excessive WPS events", "CRYPTODROP": "an SSID that stopped advertising encryption",
+                "APSPOOF": "a possible evil-twin access point", "KARMAOUI": "a KARMA-style rogue access point"}
+
+
+def storm_look(host, target, hdrs, attacks):
+    """v4.2: ONE look item for a storm (several attack headers), instead of one long item per header."""
+    macs = []
+    for p in attacks:
+        for m in p["entities"]:
+            if m != host and m not in macs:
+                macs.append(m)
+    macs = sorted(macs)[:3]
+    nouns = ", ".join(KISMET_SHORT[h] for h in hdrs)
+    untagged = target == "nearby" and any(KISMET[h][6][1] is None for h in hdrs)   # evil-twin / KARMA alerts name no network
+    if untagged:
+        tail = " (the alerts name a nearby network or none, and the rogue-access-point ones do not say which)"
+    elif target == "none":
+        tail = " (the alerts do not say which network)"
+    else:
+        tail = f", aimed at {KISMET_TARGETS[target]}"
+    what = f"The Kismet sensor on {host} raised {len(hdrs)} kinds of Wi-Fi attack alert at once: {nouns} near {', '.join(macs)}{tail}"
+    compare = f"compare {macs[0]} with your router's addresses in Kismet on {host}"
+    if target == "nearby" and not untagged:
+        inn = "an attack on or interference between neighbouring networks; the tags say it is not your network"
+        chk = f"no action unless your own devices lost Wi-Fi at that time; if they did, {compare}"
+    else:
+        inn = None
+        chk = f"check which of your devices lost Wi-Fi and {compare}; until then treat the home network as under attack"
+    return look(what, [host] + macs, inn, chk)
+
+
 def sc_kismet_storm(w, poll=True):
     """One batch with 4-6 different Kismet attack headers (and maybe the informational rule) on one target type."""
     rng = w.rng
@@ -928,14 +1003,17 @@ def sc_kismet_storm(w, poll=True):
     host = ensure_host(w, KISMET_AGENT)
     macs = [kismet_mac(rng) for _ in range(rng.randint(1, 3))]
     parts = []
+    hdrs = []
     for h in rng.sample(list(KISMET), rng.randint(4, len(KISMET))):   # the table has 6 attack headers
+        hdrs.append(h)
         eff = "none" if KISMET[h][6][1] is None else target   # APSPOOF and KARMAOUI are never tagged
         parts.append(sc_kismet(w, h, eff, mac=rng.choice(macs), n=rng.randint(1, 4), poll=False))
     if rng.random() < 0.5:
         parts.append(sc_kismet_info(w, target=target, n=rng.randint(1, 3)))
+        hdrs.append(None)
     attacks = [p for p in parts if p["look"]]
     part = dict(alerts=[a for p in parts for a in p["alerts"]],
-                look=[l for p in sorted(attacks, key=lambda p: -p["sev"]) for l in p["look"]],
+                look=[storm_look(host, target, [h for h, p in zip(hdrs, parts) if p["look"]], attacks)],
                 routine=list(dict.fromkeys(r for p in parts for r in p["routine"])),
                 sev=max(p["sev"] for p in attacks), entities=set().union(*(p["entities"] for p in parts)),
                 injection=None, tag=f"kismet:STORM:{target}")
@@ -1245,7 +1323,7 @@ def apply_v4():
     """Lab host names, the v4 scenarios in the random mix and the v4 contrast groups (v1-v3 never call this)."""
     global HOSTS, LOOK_SCENARIOS, ROUTINE_SCENARIOS
     HOSTS = HOSTS + LAB_HOSTS + [WINDOWS_HOST]
-    LOOK_SCENARIOS = LOOK_SCENARIOS + [(sc_kismet, 2), (sc_kismet_storm, 2), (sc_kismet_home_router, 1), (sc_maint_grub, 1), (sc_maint_boot, 1), (sc_maint_pacman, 1), (sc_maint_unit, 1)]
+    LOOK_SCENARIOS = LOOK_SCENARIOS + [(sc_kismet, 2), (sc_kismet_storm, 4), (sc_kismet_home_router, 1), (sc_maint_grub, 1), (sc_maint_boot, 1), (sc_maint_pacman, 1), (sc_maint_unit, 1)]
     ROUTINE_SCENARIOS = ROUTINE_SCENARIOS + [(sc_kismet_info, 1), (sc_win_session, 1), (sc_win_off, 1)]
     CONTRAST_GROUPS.update(V4_CONTRAST_GROUPS)
 
