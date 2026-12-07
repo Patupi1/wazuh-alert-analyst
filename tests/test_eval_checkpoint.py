@@ -144,13 +144,26 @@ class T(Base):
         wake.write_text(f"#!/bin/sh\necho x >> {flag}\n")
         wake.chmod(0o755)
         self.fake.down_after, self.fake.back_after = 4, 8
-        r = self.run_eval("b", "--max-wait", "60", "--wake-cmd", str(wake))
+        r = self.run_eval("b", "--max-wait", "60", "--wake-cmd", str(wake), "--wake-every", "9999")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         _, preds = self.results("b")
         self.assertEqual(len(preds), 10)
         self.assertFalse(any(o.startswith("ERROR:") for _, o in preds))
         self.assertEqual(len(flag.read_text().split()), 1)
         self.assertGreaterEqual(self.fake.dropped, 1)
+
+    def test_b2_wake_repeats_during_outage(self):
+        flag = self.res / "woke"
+        wake = self.res / "wake.sh"
+        wake.write_text(f"#!/bin/sh\necho x >> {flag}\n")
+        wake.chmod(0o755)
+        self.fake.down_after, self.fake.back_after = 4, 10
+        r = self.run_eval("b2", "--max-wait", "60", "--wake-cmd", str(wake), "--wake-every", "3")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        _, preds = self.results("b2")
+        self.assertEqual(len(preds), 10)
+        self.assertFalse(any(o.startswith("ERROR:") for _, o in preds))
+        self.assertGreaterEqual(len(flag.read_text().split()), 2)
 
     def test_c_exit75_then_resume(self):
         base = self.baseline()

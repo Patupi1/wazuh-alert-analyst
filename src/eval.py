@@ -28,8 +28,8 @@ Crash-safe checkpointing (ollama: models only):
   --fresh      delete an existing partial and start over
   --resume     also reuse results/<label>.partial.jsonl.done of a finished run (default: a finished label restarts fresh)
   Connection failures (refused/reset/timeout/HTTP 5xx) are retried with backoff 5s..60s for up to --max-wait
-  seconds per outage (default 7200); --wake-cmd "<cmd>" is run once (no shell, 60s timeout) at the start of each
-  outage. Still down -> exit 75 (EX_TEMPFAIL), no results json written: rerun the same command to resume.
+  seconds per outage (default 7200); --wake-cmd "<cmd>" is run (no shell, 60s timeout) at the start of each
+  outage and every --wake-every seconds while it lasts. Still down -> exit 75 (EX_TEMPFAIL), no results json written: rerun the same command to resume.
   HTTP 4xx (e.g. model not found) -> exit 2, never recorded as an answer.
   results/<label>.json is only written (atomically) by a complete run; the partial is then renamed
   to <label>.partial.jsonl.done.
@@ -192,7 +192,7 @@ class OllamaChat:
     Optional checkpoint file, outage retry and wake command (see module docstring)."""
 
     def __init__(self, name, url="http://localhost:11434", num_ctx=4096, num_predict=900, think=None,
-                 checkpoint=None, max_wait=7200, wake_cmd=None, total=None):
+                 checkpoint=None, max_wait=7200, wake_cmd=None, total=None, wake_every=300):
         self.name, self.url, self.opts = name, url, {"temperature": 0, "num_ctx": num_ctx, "num_predict": num_predict}
         # Qwen3 GGUFs: Ollama renders the GGUF's own template; "think": false gives the training prompt (empty
         # <think></think> block). None = key not sent (Tiny Aya, older runs).
@@ -200,6 +200,7 @@ class OllamaChat:
         self.latency, self.tokens = [], []
         self.checkpoint, self.max_wait, self.wake_cmd, self.total = checkpoint, max_wait, wake_cmd, total
         self.cache = {}
+        self.wake_every, self.last_wake = wake_every, 0.0
         self.outage_start = None
 
     def options(self):
@@ -275,12 +276,18 @@ class OllamaChat:
             self.outage_start, self.delay = now, 5
             print(f"connection failure: {err}", flush=True)
             self._wake()
+            self.last_wake = now
         waited = now - self.outage_start
+        if self.wake_cmd and self.wake_every > 0 and now - self.last_wake >= self.wake_every:
+            self._wake()
+            self.last_wake = now
         if waited >= self.max_wait:
             saved = len(self.cache)
             die(f"Lab-compute unreachable for {waited:.0f} s; {saved}/{self.total if self.total is not None else '?'} "
                 f"answers saved in {self.checkpoint}; rerun the same command to resume", EX_TEMPFAIL)
         sleep = min(self.delay, max(self.max_wait - waited, 0.1))
+        if self.wake_cmd and self.wake_every > 0:
+            sleep = min(sleep, max(self.last_wake + self.wake_every - now, 0.1))
         print(f"  still down ({waited:.0f}s of {self.max_wait}s), retry in {sleep:.0f}s", flush=True)
         time.sleep(sleep)
         self.delay = min(self.delay * 2, 60)
@@ -372,7 +379,8 @@ def main():
     ap.add_argument("--num-predict", type=int, default=900, help="max answer tokens")
     ap.add_argument("--think", choices=["off", "on"], help="send Ollama's think flag (Qwen3: off); default: not sent")
     ap.add_argument("--max-wait", type=float, default=7200, help="seconds to keep retrying one connection outage before exit 75")
-    ap.add_argument("--wake-cmd", help='run once per outage (no shell), e.g. "ssh lab-a ~/compute/wake-lab-compute"')
+    ap.add_argument("--wake-cmd", help='run at the start of each outage and every --wake-every seconds while it lasts (no shell), e.g. "ssh lab-a ~/compute/wake-lab-compute"')
+    ap.add_argument("--wake-every", type=float, default=300, help="re-run --wake-cmd every N seconds while an outage lasts (0 = only once)")
     ap.add_argument("--fresh", action="store_true", help="delete an existing partial checkpoint and start over")
     ap.add_argument("--resume", action="store_true", help="also reuse the .done checkpoint of a finished run")
     a = ap.parse_args()
@@ -389,7 +397,7 @@ def main():
         model = OllamaChat(a.model.split(":", 1)[1], a.ollama_url, num_ctx=a.num_ctx, num_predict=a.num_predict,
                            think=None if a.think is None else a.think == "on",
                            checkpoint=RESULTS / f"{a.label}.partial.jsonl", max_wait=a.max_wait, wake_cmd=a.wake_cmd,
-                           total=len(samples))
+                           total=len(samples), wake_every=a.wake_every)
         model.open_checkpoint(model.header(a.data, a.label), fresh=a.fresh, resume=a.resume)
         res = ak.evaluate(samples, model=model, scorers=SCORERS, experiment_name=a.label, cache=False)
         lat = model.latency
