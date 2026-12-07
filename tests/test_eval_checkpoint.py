@@ -82,10 +82,13 @@ class Base(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp())
         cls.orig = cls.tmp / "eval_orig.py"
-        src = subprocess.check_output(["git", "show", "HEAD:src/eval.py"], cwd=ROOT).decode()
-        # HEAD may be the checkpoint commit itself; the original is the parent of the first eval-checkpoint commit.
-        if "open_checkpoint" in src:
-            src = subprocess.check_output(["git", "show", "HEAD~1:src/eval.py"], cwd=ROOT).decode()
+        # the original = the newest committed eval.py without checkpointing (walk back past the checkpoint commits)
+        for n in range(50):
+            src = subprocess.check_output(["git", "show", f"HEAD~{n}:src/eval.py"], cwd=ROOT).decode()
+            if "open_checkpoint" not in src:
+                break
+        else:
+            raise RuntimeError("no pre-checkpoint eval.py in the last 50 commits")
         # put it next to the real src so relative imports (prompt, gen_alerts) work
         cls.orig = ROOT / "src" / "_eval_orig_tmp.py"
         # the original has no EVAL_RESULTS_DIR: redirect its output dir (only change)
