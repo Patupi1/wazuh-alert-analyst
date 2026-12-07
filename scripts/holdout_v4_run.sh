@@ -2,6 +2,7 @@
 # Score one Ollama model on the v4 held-out set (data/holdout_v4, final scoring only), headline numbers only.
 # Same steps as scripts/holdout_run.sh: raw eval -> curated rescore -> brute-force rule -> rule curated rescore.
 # v4 batches need --num-ctx 8192; Qwen3 models need --think off.
+# Crash-safe: eval.py checkpoints every answer; if it stops (outage, exit 75, crash) rerun the same command to resume.
 # Usage: [HOLDOUT=v4_1] scripts/holdout_v4_run.sh <label> <ollama-model> <ollama-url> [extra eval.py args, e.g. --think off]
 # HOLDOUT picks data/holdout_<tag> (default v4); labels end in holdout<tag without _> (holdoutv4, holdoutv41).
 set -uo pipefail
@@ -27,7 +28,7 @@ PY
 }
 L="$label-$HL"
 echo "$(date '+%F %T') start $L ($model at $url, ${E[*]})" >>"$LOG"
-python src/eval.py --data "$RAW" --model "ollama:$model" --ollama-url "$url" --label "$L" "${E[@]}" >>"$LOG" 2>&1 || { echo "raw eval failed, see $LOG"; exit 1; }
+python src/eval.py --data "$RAW" --model "ollama:$model" --ollama-url "$url" --label "$L" "${E[@]}" >>"$LOG" 2>&1 || { rc=$?; echo "raw eval failed (exit $rc), see $LOG; partial answers are kept in results/$L.partial.jsonl - rerun the same command to resume"; exit 1; }
 python src/eval.py --data "$RAW" --curated "$CUR" --model "ollama:$model" --ollama-url "$url" --from-results "results/$L.json" --label "$L-curated" "${E[@]}" >>"$LOG" 2>&1 \
   && python -I scripts/apply_rule.py "results/$L.json" "$RAW" "results/rule_in/$label-rule-$HL-in.json" >>"$LOG" 2>&1 \
   && python src/eval.py --data "$RAW" --curated "$CUR" --model "ollama:$model" --ollama-url "$url" --from-results "results/rule_in/$label-rule-$HL-in.json" --label "$label-rule-$HL-curated" "${E[@]}" >>"$LOG" 2>&1 \

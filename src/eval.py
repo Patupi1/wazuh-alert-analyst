@@ -18,14 +18,36 @@ Usage:
   eval.py --data data/synthetic/test_raw.jsonl --model ollama:hf.co/CohereLabs/tiny-aya-global-GGUF:Q4_K_M --label base-test
   eval.py --data ... --model hf:<repo>            (transformers, for Colab)
 Results go to results/<label>.json (headline, per-metric stats, every prediction).
+Set EVAL_RESULTS_DIR to write elsewhere (default: <repo>/results).
+
+Crash-safe checkpointing (ollama: models only):
+  Every successful answer is appended (flush + fsync) to results/<label>.partial.jsonl, keyed by a sha256 of
+  (model, options incl. think, system prompt, user prompt). The first line is a header (model, options, data,
+  label). If an unfinished .partial.jsonl exists, the run resumes from it automatically ("resuming: N cached
+  answers"; a truncated last line is ignored). A header that does not match the current run -> exit 2, unless --fresh.
+  --fresh      delete an existing partial and start over
+  --resume     also reuse results/<label>.partial.jsonl.done of a finished run (default: a finished label restarts fresh)
+  Connection failures (refused/reset/timeout/HTTP 5xx) are retried with backoff 5s..60s for up to --max-wait
+  seconds per outage (default 7200); --wake-cmd "<cmd>" is run once (no shell, 60s timeout) at the start of each
+  outage. Still down -> exit 75 (EX_TEMPFAIL), no results json written: rerun the same command to resume.
+  HTTP 4xx (e.g. model not found) -> exit 2, never recorded as an answer.
+  results/<label>.json is only written (atomically) by a complete run; the partial is then renamed
+  to <label>.partial.jsonl.done.
 """
 import argparse
 import dataclasses
+import hashlib
+import http.client
 import json
+import os
 import re
+import shlex
+import socket
 import statistics
+import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -36,6 +58,8 @@ from prompt import SCHEMA, SYSTEM, batch_json, user_message  # noqa: E402
 from gen_alerts import HOSTS  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
+RESULTS = Path(os.environ.get("EVAL_RESULTS_DIR") or ROOT / "results")
+EX_TEMPFAIL = 75
 KEYS = ["severity", "prompt_injection", "summary", "needs_a_look", "routine", "next_step"]
 IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 PATH_RE = re.compile(r"(?<![\w/])/(?:etc|usr|var|home|root|tmp|dev|opt|srv|bin)/[\w./-]+")
@@ -158,33 +182,155 @@ CONDITIONAL = [
 ]
 
 
-class OllamaChat:
-    """list[str] -> list[str] over Ollama's chat API, system prompt fixed; records latency."""
+def die(msg, code):
+    print(msg, file=sys.stderr, flush=True)
+    sys.exit(code)
 
-    def __init__(self, name, url="http://localhost:11434", num_ctx=4096, num_predict=900, think=None):
+
+class OllamaChat:
+    """list[str] -> list[str] over Ollama's chat API, system prompt fixed; records latency.
+    Optional checkpoint file, outage retry and wake command (see module docstring)."""
+
+    def __init__(self, name, url="http://localhost:11434", num_ctx=4096, num_predict=900, think=None,
+                 checkpoint=None, max_wait=7200, wake_cmd=None, total=None):
         self.name, self.url, self.opts = name, url, {"temperature": 0, "num_ctx": num_ctx, "num_predict": num_predict}
         # Qwen3 GGUFs: Ollama renders the GGUF's own template; "think": false gives the training prompt (empty
         # <think></think> block). None = key not sent (Tiny Aya, older runs).
         self.think = think
         self.latency, self.tokens = [], []
+        self.checkpoint, self.max_wait, self.wake_cmd, self.total = checkpoint, max_wait, wake_cmd, total
+        self.cache = {}
+        self.outage_start = None
+
+    def options(self):
+        return {**self.opts, "think": self.think}
+
+    def key(self, prompt):
+        blob = json.dumps([self.name, self.options(), SYSTEM, prompt], sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(blob.encode()).hexdigest()
+
+    def header(self, data, label):
+        return {"header": 1, "model": self.name, "options": self.options(), "data": data, "label": label}
+
+    def open_checkpoint(self, header, fresh=False, resume=False):
+        """Load/validate the partial file, then open it for appending. Exits 2 on a stale checkpoint."""
+        path = self.checkpoint
+        path.parent.mkdir(parents=True, exist_ok=True)
+        done = path.with_name(path.name + ".done")
+        if fresh and path.exists():
+            path.unlink()
+        if resume and not path.exists() and done.exists():
+            path.write_bytes(done.read_bytes())
+        if path.exists():
+            raw = path.read_bytes()
+            keep = raw.rfind(b"\n") + 1          # drop a truncated (unterminated) last line
+            if keep < len(raw):
+                with open(path, "r+b") as f:
+                    f.truncate(keep)
+                raw = raw[:keep]
+            rows = []
+            for line in raw.decode(errors="replace").splitlines():
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
+            if rows:
+                h = rows[0]
+                if h != header:
+                    die(f"checkpoint {path} does not match this run (model/options/data/label differ):\n"
+                        f"  file: {json.dumps(h)}\n  now:  {json.dumps(header)}\n"
+                        f"Use --fresh to discard it, or rerun with the original arguments.", 2)
+                self.cache = {r["key"]: r for r in rows[1:] if "key" in r}
+        self.fh = open(path, "a")
+        if not self.cache and self.fh.tell() == 0:
+            self._append(header)
+        if self.cache:
+            print(f"resuming: {len(self.cache)} cached answers", flush=True)
+
+    def _append(self, row):
+        self.fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        self.fh.flush()
+        os.fsync(self.fh.fileno())
+
+    def finish(self):
+        """Complete run: keep the partial as <label>.partial.jsonl.done."""
+        if self.checkpoint:
+            self.fh.close()
+            os.replace(self.checkpoint, self.checkpoint.with_name(self.checkpoint.name + ".done"))
+
+    def _wake(self):
+        if not self.wake_cmd:
+            return
+        print(f"outage: running wake command: {self.wake_cmd}", flush=True)
+        try:
+            r = subprocess.run(shlex.split(self.wake_cmd), shell=False, timeout=60, capture_output=True, text=True)
+            print(f"wake command exit {r.returncode}", flush=True)
+        except Exception as e:
+            print(f"wake command failed: {e}", flush=True)
+
+    def _outage(self, err):
+        """Called on a connection-level failure; sleeps (backoff) or exits 75 when --max-wait is exceeded."""
+        now = time.time()
+        if self.outage_start is None:
+            self.outage_start, self.delay = now, 5
+            print(f"connection failure: {err}", flush=True)
+            self._wake()
+        waited = now - self.outage_start
+        if waited >= self.max_wait:
+            saved = len(self.cache)
+            die(f"Lab-compute unreachable for {waited:.0f} s; {saved}/{self.total if self.total is not None else '?'} "
+                f"answers saved in {self.checkpoint}; rerun the same command to resume", EX_TEMPFAIL)
+        sleep = min(self.delay, max(self.max_wait - waited, 0.1))
+        print(f"  still down ({waited:.0f}s of {self.max_wait}s), retry in {sleep:.0f}s", flush=True)
+        time.sleep(sleep)
+        self.delay = min(self.delay * 2, 60)
 
     def one(self, prompt):
+        k = self.key(prompt) if self.checkpoint else None
+        if k in self.cache:
+            c = self.cache[k]
+            self.latency.append(c.get("latency", 0.0))
+            self.tokens.append(c.get("tokens", 0))
+            return c["output"]
         body = {"model": self.name, "stream": False, "keep_alive": "15m", "options": self.opts,
                 "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]}
         if self.think is not None:
             body["think"] = self.think
         req = urllib.request.Request(self.url + "/api/chat", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-        for attempt in range(3):
+        attempt = 0
+        while True:
             try:
                 t = time.time()
                 out = json.load(urllib.request.urlopen(req, timeout=900))
-                self.latency.append(time.time() - t)
-                self.tokens.append(out.get("eval_count", 0))
-                return out["message"]["content"]
-            except Exception as e:
+                dt = time.time() - t
+                text = out["message"]["content"]
+                self.outage_start = None
+                break
+            except urllib.error.HTTPError as e:
+                if e.code >= 500:
+                    self._outage(e)
+                elif 400 <= e.code < 500:
+                    die(f"HTTP {e.code} from {self.url}: {e.read()[:300]!r} (model {self.name!r}); not retrying", 2)
+                else:
+                    attempt += 1
+                    err = e
+            except (urllib.error.URLError, ConnectionError, TimeoutError, socket.timeout,
+                    http.client.RemoteDisconnected, http.client.IncompleteRead):
+                self._outage(sys.exc_info()[1])
+            except Exception as e:                    # model-level oddity (bad JSON, missing field)
+                attempt += 1
                 err = e
+            if attempt:
+                if attempt >= 3:
+                    return f"ERROR: {err}"
                 time.sleep(2)
-        return f"ERROR: {err}"
+        self.latency.append(dt)
+        self.tokens.append(out.get("eval_count", 0))
+        if self.checkpoint:
+            row = {"key": k, "output": text, "latency": dt, "tokens": out.get("eval_count", 0), "t": time.time()}
+            self.cache[k] = row
+            self._append(row)
+        return text
 
     def __call__(self, prompts):
         return [self.one(p) for p in prompts]
@@ -225,9 +371,14 @@ def main():
     ap.add_argument("--num-ctx", type=int, default=4096, help="Ollama context (v1-v3 4096; v4 batches need 8192)")
     ap.add_argument("--num-predict", type=int, default=900, help="max answer tokens")
     ap.add_argument("--think", choices=["off", "on"], help="send Ollama's think flag (Qwen3: off); default: not sent")
+    ap.add_argument("--max-wait", type=float, default=7200, help="seconds to keep retrying one connection outage before exit 75")
+    ap.add_argument("--wake-cmd", help='run once per outage (no shell), e.g. "ssh lab-a ~/compute/wake-lab-compute"')
+    ap.add_argument("--fresh", action="store_true", help="delete an existing partial checkpoint and start over")
+    ap.add_argument("--resume", action="store_true", help="also reuse the .done checkpoint of a finished run")
     a = ap.parse_args()
 
     samples = load_samples(a.data, a.limit, a.curated)
+    ollama = None
     if a.from_results:
         prev = json.load(open(a.from_results))
         outs = {p["sample_id"]: p["raw_output"] for p in prev["predictions"]}
@@ -236,9 +387,13 @@ def main():
         lat = []
     elif a.model.startswith("ollama:"):
         model = OllamaChat(a.model.split(":", 1)[1], a.ollama_url, num_ctx=a.num_ctx, num_predict=a.num_predict,
-                           think=None if a.think is None else a.think == "on")
+                           think=None if a.think is None else a.think == "on",
+                           checkpoint=RESULTS / f"{a.label}.partial.jsonl", max_wait=a.max_wait, wake_cmd=a.wake_cmd,
+                           total=len(samples))
+        model.open_checkpoint(model.header(a.data, a.label), fresh=a.fresh, resume=a.resume)
         res = ak.evaluate(samples, model=model, scorers=SCORERS, experiment_name=a.label, cache=False)
         lat = model.latency
+        ollama = model
     else:
         model = a.model
         res = ak.evaluate(samples, model=model, scorers=SCORERS, adapter=ak.ChatAdapter(system_prompt=SYSTEM),
@@ -260,9 +415,14 @@ def main():
                "subset_n": subset_n, "stats": stats, "fingerprint": res.fingerprint, "errors": res.errors,
                "latency_s": {"mean": statistics.mean(lat), "median": statistics.median(lat), "max": max(lat)} if lat else None,
                "predictions": preds}
-    out = ROOT / "results" / f"{a.label}.json"
-    out.parent.mkdir(exist_ok=True)
-    json.dump(summary, open(out, "w"), indent=1, default=str)
+    out = RESULTS / f"{a.label}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(summary, f, indent=1, default=str)
+    os.replace(tmp, out)
+    if ollama:
+        ollama.finish()
     print(f"\n== {a.label}: n={len(samples)}")
     for k, v in sorted(headline.items()):
         print(f"  {k:22s} {v:.3f}" + (f"   (n={subset_n[k]})" if k in subset_n else ""))
