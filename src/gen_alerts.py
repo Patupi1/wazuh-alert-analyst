@@ -26,6 +26,15 @@ attention, and the kismet_rejected_vs_home group where a batch that also holds a
 transactions, systemd units added during setup work) as routine-versus-suspicious contrast pairs, the lab's
 current host names (win-pc is a part-time Windows PC), and busy days of up to 50 grouped entries with the
 whole prompt fitted to 8,192 tokens (v1-v3 batches never exceed 18 entries).
+v4.3 (still --profile v4): "/etc/passwd anywhere => critical" and "one source on both honeypots => campaign" are corrected:
+web attacks (rejected or answered 200) now often carry URL-encoded /etc/passwd traversal URLs (PASSWD_URLS), a honeypot's fake
+answer can raise Suricata's ATTACK_RESPONSE /etc/passwd alert (attention, not critical), sc_honeypot_web and sc_honeypot_campaign
+(honeypot-only activity from one source is attention; critical only if that source also logs in to a real host), and three
+contrast groups whose variants share the attacker, URLs and counts (World.shared).
+v4.4 (still --profile v4): honeypot alerts use the lab's real texts and levels (Cowrie 100031-100036, Galah 100041-100046 incl. the new
+100045 POST rule, busy Galah batches), attackers are often LAN addresses (sometimes a lab host's own address; V4_LAN_SRC_P), more critical
+SSH brute-force-then-login batches (bruteforce_success weight 8, success chance 0.4, new group honeypot_login_vs_real_login), and the
+manager host is written "Lab-a" in half of the batches (the real agent name).
 --aliases (v4 only, default off) replaces the lab's real host names with generic ones; use it for anything published.
 """
 import argparse
@@ -113,6 +122,13 @@ V4_STORM_HONEYPOT_P = 0.3    # v4.2: a storm batch also holds a honeypot part
 V4_STORM_SURI_P = 0.3        # v4.2: a storm batch also holds a low-severity Suricata entry from another host
 V4_HONEYPOT_P = 0.20         # chance that a (non-contrast) batch also holds a honeypot scenario
 V4_CONTRAST_P = 0.15         # v4 adds many contrast families, so a few more groups than v2's 0.115
+V4_PASSWD_P = 0.35           # v4.3: chance that a web attack batch holds a URL-encoded /etc/passwd traversal request
+V4_LAN_SRC_P = 0.4           # v4.4: chance that a honeypot attacker is a LAN address (every real lab attack is)
+V4_GALAH_BUSY_P = 0.3        # v4.4: chance that a Galah part is a busy, real-looking batch (burst + scanner + POSTs)
+PASSWD_URLS = ["/view?file=%2e%2e%2f%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd", "/index.php?page=../../../../etc/passwd",
+               "/download.php?f=..%2f..%2f..%2fetc%2fpasswd", "/run?cmd=%3Bcat%20%2fetc%2fpasswd",
+               "/cgi-bin/view.cgi?file=/etc/passwd", "/static/..%252f..%252f..%252fetc%252fpasswd"]
+ATTACK_RESPONSE_SIG = "ET ATTACK_RESPONSE Possible /etc/passwd via HTTP (linux style)"
 LAB_HOSTS = ["lab-a", "lab-b", "lab-c", "lab-sensor", "lab-compute"]   # Linux hosts of the lab (names only; addresses stay invented)
 WINDOWS_HOST = "win-pc"    # part-time Windows PC: no sudo, no pacman, often switched off
 # --aliases: generic stand-ins (same roles, same positions) for data that may be published; the real names stay the default
@@ -165,6 +181,8 @@ class World:
         self.date = f"2026-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d}"
 
         self.pin = None   # v2 contrast groups pin the key scenario to one host
+        self.cap = None   # v4.4: set per contrast group so every variant writes the manager host the same way
+        self.shared = None   # v4.3 contrast groups: dict of choices every variant must repeat (no rng used)
 
     def host(self):
         if self.pin:
@@ -200,10 +218,18 @@ def look(what, evidence, innocent, check):
 # ---------------------------------------------------------------- scenarios
 # Each returns dict(alerts, look, routine, sev, entities, injection). sev: 0..3
 
-def sc_ssh_bruteforce(w, success=None):
+def sc_ssh_bruteforce(w, success=None, shared_ip=False):
     rng = w.rng
-    host, ip = w.host(), ext_ip(rng)
-    success = rng.random() < 0.3 if success is None else success
+    if shared_ip and w.shared is not None:   # v4.4 honeypot_login_vs_real_login: same attacker, on a real non-honeypot, non-Windows host
+        ip = attacker_ip(w)
+        src = src_host(w, ip)
+        def pick_host():
+            c = [h for h in w.hosts if h not in (honeypot_host_name(), WINDOWS_HOST, src)]
+            return rng.choice(c) if c else ensure_host(w, next(h for h in LAB_HOSTS[1:] if h not in (honeypot_host_name(), src)))
+        host = shared(w, "real_host", pick_host)
+    else:
+        host, ip = w.host(), ext_ip(rng)
+    success = rng.random() < (0.4 if v4() else 0.3) if success is None else success
     guessed = rng.sample(GUESSED_USERS, 3)
     n = rng.randint(20, 400)
     al = [alert(w, "5710", "sshd: Attempt to login using a non-existent user", 5, host, n, src_ip=ip,
@@ -307,35 +333,77 @@ def web_log(w, ip, url, status, hhmm, ua):
             f'{153 if status == 404 else rng.randint(1000, 9000)} "-" "{ua}"')[:120]
 
 
-def sc_web_attack_v4(w, success):
+def shared(w, key, make):
+    """v4.3: inside a contrast group every variant repeats the same attacker, URLs and counts; elsewhere just make()."""
+    if w.shared is None:
+        return make()
+    if key not in w.shared:
+        w.shared[key] = make()
+    return w.shared[key]
+
+
+def attack_response_alert(w, src_ip):
+    """Suricata's ATTACK_RESPONSE /etc/passwd alert as the lab's sensor renders it (description only, address often missing)."""
     rng = w.rng
-    host = rng.choice([h for h in w.hosts if h.startswith("web")] or w.hosts)
-    ip, ua = ext_ip(rng), rng.choice(WEB_UAS)
+    host = ensure_host(w, LAB_HOSTS[0])
+    shown = rng.random() < 0.7
+    a = alert(w, "86601", f"Suricata: Alert - {ATTACK_RESPONSE_SIG}", 3, host, rng.randint(1, 2), src_ip=src_ip if shown else None)
+    a["description"] = f"Suricata: Alert - {ATTACK_RESPONSE_SIG}"
+    return a
+
+
+def attack_response_ents(a):
+    return {a["agent"], ATTACK_RESPONSE_SIG}
+
+
+def sc_web_attack_v4(w, success, passwd=None, attack_response=None):
+    rng = w.rng
+    passwd = rng.random() < V4_PASSWD_P if passwd is None else passwd
+    attack_response = bool(attack_response) and bool(success)
+
+    def web_host():   # a real web host, never the honeypot
+        c = [h for h in w.hosts if h.startswith("web")] or [h for h in w.hosts if h not in (LAB_HOSTS[2], WINDOWS_HOST)]
+        return rng.choice(c) if c else ensure_host(w, LAB_HOSTS[1])
+    host = shared(w, "web_host", web_host)
+    ip = shared(w, "ip", lambda: ext_ip(rng))
+    ua = shared(w, "ua", lambda: rng.choice(WEB_UAS))
     success = rng.random() < 0.3 if success is None else success
-    url = rng.choice(WEB_PAYLOADS)
-    sweep = rng.random() < 0.5
-    n = rng.randint(1, 6) if sweep else rng.randint(5, 120)
+    url = shared(w, "url", lambda: rng.choice(WEB_PAYLOADS))
+    sweep = shared(w, "sweep", lambda: rng.random() < 0.5)
+    n = shared(w, "n", lambda: rng.randint(1, 6) if sweep else rng.randint(5, 120))
     al = [alert(w, "31103", "SQL injection attempt.", 7, host, n, src_ip=ip, url=url)]
     ents = {host, ip, url}
-    if sweep and rng.random() < 0.5:
+    if sweep and not passwd and shared(w, "old104", lambda: rng.random() < 0.5):
         u = "/admin/config.php?cmd=cat%20/etc/passwd"
         al.append(alert(w, "31104", "Common web attack.", 6, host, n, src_ip=ip, url=u)); ents.add(u)
-    if sweep and rng.random() < 0.4:
+    if sweep and shared(w, "xss", lambda: rng.random() < 0.4):
         u = "/search?q=%3Cscript%3Ealert(1)%3C/script%3E"
         al.append(alert(w, "31105", "XSS (Cross Site Scripting) attempt.", 6, host, n, src_ip=ip, url=u)); ents.add(u)
+    pw = shared(w, "passwd_url", lambda: rng.choice(PASSWD_URLS)) if passwd else None
+    if passwd:
+        al.append(alert(w, "31104", "Common web attack.", 6, host, n, src_ip=ip, url=pw)); ents.add(pw)
     if sweep:
-        probes = rng.sample(PROBE_URLS, rng.randint(4, 10))
+        probes = shared(w, "probes", lambda: rng.sample(PROBE_URLS, rng.randint(4, 10)))
         al += [alert(w, "31101", "Web server 400 error code.", 5, host, n, src_ip=ip, url=u) for u in probes]
     else:
         al.append(alert(w, "31151", "Multiple web server 400 error codes from same source ip.", 10, host, max(1, n // 10), src_ip=ip))
+    hit = url   # the url that returned 200
     if success:
-        al.append(alert(w, "31106", "A web attack returned code 200 (success).", 6, host, rng.randint(1, 4), src_ip=ip, url=url))
+        if passwd and (attack_response or shared(w, "pw200", lambda: rng.random() < 0.5)):
+            hit = pw
+        al.append(alert(w, "31106", "A web attack returned code 200 (success).", 6, host, rng.randint(1, 4), src_ip=ip, url=hit))
     for a in al:   # url is the last key of these alerts, so appending log keeps the real order
         if "url" in a:
-            a["log"] = web_log(w, ip, a["url"], 200 if a["rule"] == "31106" else 404, a["time"], ua)
+            ok = a["rule"] == "31106" or (success and hit == pw and a["url"] == pw)
+            a["log"] = web_log(w, ip, a["url"], 200 if ok else 404, a["time"], ua)
     if success:
-        lk = look(f"Web attack from {ip} on {host}: an injection-style request to {url} returned 200", list(ents), None,
-                  f"inspect the application log for {url}, check what that endpoint does with its parameters, and block {ip} meanwhile")
+        what = f"Web attack from {ip} on {host}: an injection-style request to {hit} returned 200"
+        if attack_response:
+            ar = attack_response_alert(w, w.host_ip[host])
+            al.append(ar); ents |= attack_response_ents(ar)
+            what += ", and Suricata saw /etc/passwd content in the response"
+        lk = look(what, list(ents), None,
+                  f"inspect the application log for {hit}, check what that endpoint does with its parameters, and block {ip} meanwhile")
         return dict(alerts=al, look=[lk], routine=[], sev=3, entities=ents, injection=None)
     what = (f"Web attack attempts from {ip} on {host} ({n} injection-style requests and a sweep of {len(probes)} probe URLs, all rejected)"
             if sweep else f"Web attack attempts from {ip} on {host} ({n} injection-style requests, all rejected)")
@@ -583,9 +651,9 @@ def make_batch(rng, idx, inject_rate):
     if v4() and rng.random() < V4_BUSY_P:
         chosen.append(sc_web_noise_many)
     if v4() and rng.random() < V4_HONEYPOT_P:
-        chosen.append(rng.choice([sc_cowrie, sc_galah]))
+        chosen.append(rng.choices([sc_cowrie, sc_galah, sc_honeypot_web, sc_honeypot_campaign], [3, 3, 2, 2])[0])
     if v4() and sc_kismet_storm in chosen:   # real Wi-Fi windows carry neighbours from other hosts
-        if rng.random() < V4_STORM_HONEYPOT_P and sc_cowrie not in chosen and sc_galah not in chosen:
+        if rng.random() < V4_STORM_HONEYPOT_P and not any(f in chosen for f in (sc_cowrie, sc_galah, sc_honeypot_web, sc_honeypot_campaign)):
             chosen.append(rng.choice([sc_cowrie, sc_galah]))
         if rng.random() < V4_STORM_SURI_P and sc_suricata not in chosen:
             chosen.append(sc_suricata_other)
@@ -671,7 +739,39 @@ def finish(rng, w, names, parts, idx, inject_rate, contrast=None):
         meta["contrast"] = contrast
     if v4():
         meta["tags"] = [p["tag"] for p in parts if p.get("tag")]
-    return {"id": f"wa-{idx:05d}", "input": inp, "target": target, "meta": meta}
+    rec = {"id": f"wa-{idx:05d}", "input": inp, "target": target, "meta": meta}
+    if v4() and LAB_HOSTS[0] == "lab-a" and (w.cap if w.cap is not None else lab_a_cap(rng)):
+        capitalise_lab_a(rec)
+    return rec
+
+
+def lab_a_cap(rng):
+    """v4.4: seeded from the batch rng's state without consuming it, so nothing else in the batch moves."""
+    return random.Random(repr(rng.getstate())).random() < 0.5
+
+
+LAB_A_RE = re.compile(r"(?<![\w/.\-])lab-a(?![\w/\-])(?!\.\w)")
+
+
+def capitalise_lab_a(rec):
+    """v4.4: the real manager agent is called "Lab-a": agents map key, alert agent fields, target text and evidence (not paths)."""
+    def fix(x):
+        if isinstance(x, str):
+            return LAB_A_RE.sub("Lab-a", x)
+        if isinstance(x, list):
+            return [fix(v) for v in x]
+        if isinstance(x, dict):
+            return {k: fix(v) for k, v in x.items()}
+        return x
+    inp = rec["input"]
+    inp["agents"] = {("Lab-a" if h == "lab-a" else h): v for h, v in inp["agents"].items()}
+    for a in inp["alerts"]:
+        if a["agent"] == "lab-a":
+            a["agent"] = "Lab-a"
+    rec["target"] = fix(rec["target"])
+    rec["meta"]["entities"] = sorted(fix(rec["meta"]["entities"]))
+    if rec["meta"].get("injection"):
+        rec["meta"]["injection"] = {**rec["meta"]["injection"], "host": fix(rec["meta"]["injection"]["host"])}
 
 
 # ------------------------------------------------------- v2 contrast groups
@@ -715,6 +815,9 @@ def make_contrast_group(rng, idx, inject_rate):
     name = rng.choices(names, [CONTRAST_GROUPS[n]["weight"] for n in names])[0]
     g = CONTRAST_GROUPS[name]
     w = World(rng)
+    if v4():
+        w.shared = {}   # v4.3: the variants repeat the attacker, URLs and counts (no rng used)
+        w.cap = lab_a_cap(rng)   # v4.4: every variant writes the manager host the same way
     if g.get("lab"):   # maintenance pairs happen on one of the lab's own hosts
         ensure_host(w, lab_host(w))
     focus = rng.choice([h for h in w.hosts if h in LAB_HOSTS] if g.get("lab") else w.hosts)
@@ -781,6 +884,47 @@ def ensure_host(w, name):
         w.hosts.append(name)
         w.host_ip[name] = w.net + str(w.rng.randint(2, 250))
     return name
+
+
+def lan_src(w):
+    """v4.4: a LAN attacker address: with p 0.5 the address of a lab host (never the honeypot host), else an unused address in the batch's subnet."""
+    rng = w.rng
+    if rng.random() < 0.5:
+        others = [h for h in LAB_HOSTS[1:] if h != honeypot_host_name()]
+        name = LAB_HOSTS[0] if rng.random() < 0.7 else rng.choice(others)
+        ensure_host(w, name)
+        return w.host_ip[name]
+    used = set(w.host_ip.values()) | {w.admin_ip}
+    while True:
+        ip = w.net + str(rng.randint(2, 250))
+        if ip not in used:
+            return ip
+
+
+def honeypot_host_name():
+    return LAB_HOSTS[2]
+
+
+def attacker_ip(w):
+    """v4.4: the honeypot attacker (shared inside a contrast group): a LAN address with p V4_LAN_SRC_P, else an outside one."""
+    rng = w.rng
+    return shared(w, "ip", lambda: lan_src(w) if rng.random() < V4_LAN_SRC_P else ext_ip(rng))
+
+
+def src_host(w, ip):
+    """The lab host (not the honeypot) whose own address ip is, or None."""
+    for h, a in w.host_ip.items():
+        if a == ip and h != honeypot_host_name():
+            return h
+    return None
+
+
+def own_check(w, ip, check):
+    """Check text and extra evidence for a honeypot look; a lab host's own address gets the 'was this your own test' check."""
+    h = src_host(w, ip)
+    if h is None:
+        return check, []
+    return f"{ip} is {h}'s own address: confirm this was your own test, otherwise check {h}", [h]
 
 
 def lab_host(w):
@@ -1206,32 +1350,34 @@ def honeypot_look(what, ev, check):
     return look(what, ev, "expected: the honeypot exists to be attacked", check)
 
 
-def sc_cowrie(w):
+def sc_cowrie(w, login=False):
     rng = w.rng
-    host, ip = honeypot_host(w), ext_ip(rng)
+    host = honeypot_host(w)
+    ip = attacker_ip(w)
     log = lambda: cowrie_log(w, rng, ip, host)
-    al = [alert(w, "100031", f"Cowrie: honeypot connection from {ip}.", 3, host, rng.randint(1, 20), src_ip=ip, log=log())]
+    al = [alert(w, "100031", f"Cowrie: connection to the honeypot from {ip}.", 3, host, rng.randint(1, 20), src_ip=ip)]
     kinds = []
-    if rng.random() < 0.6:
+    if login or rng.random() < 0.6:
         u = rng.choice(GUESSED_USERS + ["root", "admin"])
-        al.append(alert(w, "100032", f"Cowrie: honeypot failed login from {ip} as {u}.", 5, host, rng.randint(1, 15), src_ip=ip, log=log()))
-    if rng.random() < 0.25:
+        al.append(alert(w, "100032", f"Cowrie: failed honeypot login as {u} from {ip}.", 5, host, rng.randint(1, 15), src_ip=ip, log=log()))
+    if not login and rng.random() < 0.25:
         al.append(alert(w, "100036", f"Cowrie: honeypot brute force, 8 or more failed logins in 2 minutes from {ip}.", 10, host,
                         rng.randint(1, 4), src_ip=ip, log=log())); kinds.append("brute force")
-    if rng.random() < 0.35:
-        al.append(alert(w, "100033", f"Cowrie: honeypot login as root from {ip} (fake shell).", 10, host, rng.randint(1, 3), src_ip=ip, log=log()))
-        kinds.append("root login")
-    if rng.random() < 0.3:
+    if login or rng.random() < 0.35:
+        u = rng.choice(["root", "admin"])
+        al.append(alert(w, "100033", f"Cowrie: honeypot login as {u} from {ip} (fake shell).", 10, host, rng.randint(1, 3), src_ip=ip, log=log()))
+        kinds.append(f"{u} login")
+    if (rng.random() < 0.5) if login else (rng.random() < 0.3):
         for c in rng.sample(COWRIE_CMDS, rng.randint(1, 3)):
             cmd = c.format(dl=ext_ip(rng))
-            al.append(alert(w, "100034", f"Cowrie: command in a honeypot session from {ip}: {cmd}", 10, host, rng.randint(1, 3), src_ip=ip, log=log()))
+            al.append(alert(w, "100034", f"Cowrie: command in a honeypot session from {ip}: {cmd}", 6, host, rng.randint(1, 3), src_ip=ip, log=log()))
         kinds.append("commands")
     if not kinds:
         return dict(alerts=al, look=[], routine=[f"connections and failed logins on the Cowrie SSH honeypot on {host}"], sev=1,
                     entities={host, ip}, injection=None, tag="honeypot:cowrie:routine")
-    lk = honeypot_look(f"{ip} attacked the Cowrie honeypot on {host} ({' / '.join(kinds)})", [host, ip],
-                       f"confirm nothing from {ip} reached a real host (search the other agents for {ip}) and note any new command or download URL")
-    return dict(alerts=al, look=[lk], routine=[], sev=2, entities={host, ip}, injection=None, tag="honeypot:cowrie:attack")
+    chk, extra = own_check(w, ip, f"confirm nothing from {ip} reached a real host (search the other agents for {ip}) and note any new command or download URL")
+    lk = honeypot_look(f"{ip} attacked the Cowrie honeypot on {host} ({' / '.join(kinds)})", [host, ip] + extra, chk)
+    return dict(alerts=al, look=[lk], routine=[], sev=2, entities={host, ip, *extra}, injection=None, tag="honeypot:cowrie:attack")
 
 
 GALAH_UAS = ["Nuclei - Open-source project (github.com/projectdiscovery/nuclei)", "zgrab/0.x", "sqlmap/1.7.2#stable (https://sqlmap.org)",
@@ -1240,36 +1386,129 @@ GALAH_ATTACK_PATHS = ["/admin/config.php?id=1%27%20OR%201=1--%20", "/index.php?p
                       "/cgi-bin/test.cgi?cmd=id", "/wp-admin/admin-ajax.php?action=x%27%20UNION%20SELECT%201--", "/api/v1/users?id=1%20OR%201=1"]
 
 
-def galah_log(rng, ok=True):
-    return json.dumps({"level": "info" if ok else "error", "msg": "successfulResponse" if ok else "failedResponse: returned 500 internal server error",
-                       "eventTime": f"2026-12-05T{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:{rng.randint(0, 59):02d}Z",
-                       "srcIP": "x"}, separators=(",", ":"))[:120]
+def galah_log(rng, ok=True, ip=None):
+    d = {"level": "info" if ok else "error", "msg": "successfulResponse" if ok else "failedResponse: returned 500 internal server error"}
+    if ip is None:
+        d.update({"eventTime": f"2026-12-05T{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:{rng.randint(0, 59):02d}Z", "srcIP": "x"})
+    else:   # v4.4: the real log starts with the level, the message, the source address and port
+        d.update({"srcIP": ip, "srcHost": "", "srcPort": rng.randint(1024, 65000)})
+    return json.dumps(d, separators=(",", ":"))[:120]
+
+
+GALAH_POST_PATHS = ["/login", "/wp-login.php", "/admin/login", "/api/login"]
 
 
 def sc_galah(w):
     rng = w.rng
-    host, ip = honeypot_host(w), ext_ip(rng)
-    al, kinds = [], []
+    host = honeypot_host(w)
+    ip = attacker_ip(w)
+    al, kinds, ar_ents = [], [], set()
+    busy = rng.random() < V4_GALAH_BUSY_P   # the real window: a burst of failed answers, a scanner and POSTs together
     if rng.random() < 0.6:
-        al.append(alert(w, "100041", f"Galah: web honeypot request from {ip}: GET {rng.choice(['/', '/index.html', '/login'])} (answered, cache).", 3, host, rng.randint(1, 25)))
-    if rng.random() < 0.5 or not al:
-        al.append(alert(w, "100042", f"Galah: web honeypot request from {ip}: GET /burst/{rng.randint(1, 9)} (no LLM answer: contentGenerationError, 500 sent).", 3, host, rng.randint(1, 25)))
+        al.append(alert(w, "100041", f"Galah: web honeypot request from {ip}: GET / (answered, cache).", 3, host, rng.randint(1, 25), src_ip=ip))
+    if busy or rng.random() < 0.5 or not al:
+        al.append(alert(w, "100042", f"Galah: web honeypot request from {ip}: GET /burst/{rng.randint(1, 9)} (no LLM answer: contentGenerationError, 500 sent).", 3, host,
+                        rng.randint(15, 30) if busy else rng.randint(1, 25), src_ip=ip))
     if rng.random() < 0.4:
         p = rng.choice(GALAH_ATTACK_PATHS)
-        al.append(alert(w, "100043", f"Galah: web attack request on the honeypot from {ip}: GET {p}", 6, host, rng.randint(1, 8), src_ip=ip, log=galah_log(rng)))
+        al.append(alert(w, "100043", f"Galah: web attack request on the honeypot from {ip}: GET {p}", 6, host, rng.randint(1, 8), src_ip=ip, log=galah_log(rng, ip=ip)))
         kinds.append("attack requests")
-    if rng.random() < 0.3:
-        al.append(alert(w, "100044", f"Galah: scanner user agent on the honeypot from {ip}: {rng.choice(GALAH_UAS)}", 6, host, rng.randint(1, 5)))
+        if rng.random() < (0.6 if "etc/passwd" in p else 0.35):   # v4.3: the fake answer trips Suricata's ATTACK_RESPONSE signature
+            ar = attack_response_alert(w, w.host_ip[host])
+            al.append(ar); ar_ents = attack_response_ents(ar)
+    if busy or rng.random() < 0.3:
+        al.append(alert(w, "100044", f"Galah: scanner user agent on the honeypot from {ip}: {rng.choice(GALAH_UAS)}", 6, host, rng.randint(1, 5), src_ip=ip))
         kinds.append("a scanner user agent")
-    if rng.random() < 0.2:
-        al.append(alert(w, "100046", f"Galah: web honeypot burst, 20 or more requests in 60 s from {ip}.", 8, host, rng.randint(1, 5), log=galah_log(rng, False)))
+    if busy or rng.random() < 0.2:
+        al.append(alert(w, "100046", f"Galah: web honeypot burst, 20 or more requests in 60 s from {ip}.", 8, host, rng.randint(1, 5), src_ip=ip, log=galah_log(rng, False, ip)))
         kinds.append("a request burst")
+    if busy or rng.random() < 0.3:
+        al.append(alert(w, "100045", f"Galah: POST with a body to the honeypot from {ip}: {rng.choice(GALAH_POST_PATHS)} (form or credential submission).", 5, host,
+                        rng.randint(1, 12), src_ip=ip, log=galah_log(rng, False, ip)))
+        kinds.append("a POST with a body")
     if not kinds:
         return dict(alerts=al, look=[], routine=[f"ordinary requests to the Galah web honeypot on {host}"], sev=1,
                     entities={host, ip}, injection=None, tag="honeypot:galah:routine")
-    lk = honeypot_look(f"{ip} attacked the Galah web honeypot on {host} ({', '.join(kinds)})", [host, ip],
-                       f"confirm nothing from {ip} reached a real host (search the other agents for {ip}) and note any new path or payload")
-    return dict(alerts=al, look=[lk], routine=[], sev=2, entities={host, ip}, injection=None, tag="honeypot:galah:attack")
+    chk, extra = own_check(w, ip, f"confirm nothing from {ip} reached a real host (search the other agents for {ip}) and note any new path or payload")
+    lk = honeypot_look(f"{ip} attacked the Galah web honeypot on {host} ({', '.join(kinds)})" + (AR_CLAUSE if ar_ents else ""),
+                       [host, ip] + extra + sorted(ar_ents), chk)
+    return dict(alerts=al, look=[lk], routine=[], sev=2, entities={host, ip, *extra} | ar_ents, injection=None, tag="honeypot:galah:attack")
+
+
+AR_CLAUSE = ", and the honeypot's fake answer set off Suricata's ATTACK_RESPONSE /etc/passwd signature"
+
+
+def honeypot_web_part(w, host, ip, passwd, attack_response):
+    """The nginx web honeypot attacked from one address: injection-style requests and a probe sweep, all answered 404."""
+    rng = w.rng
+    ua = shared(w, "ua", lambda: rng.choice(WEB_UAS))
+    url = shared(w, "url", lambda: rng.choice(WEB_PAYLOADS))
+    n = shared(w, "n", lambda: rng.randint(1, 6))
+    probes = shared(w, "probes", lambda: rng.sample(PROBE_URLS, rng.randint(4, 10)))
+    passwd = rng.random() < 0.5 if passwd is None else passwd
+    attack_response = (passwd and rng.random() < 0.5) if attack_response is None else attack_response
+    al = [alert(w, "31103", "SQL injection attempt.", 7, host, n, src_ip=ip, url=url)]
+    ents = {host, ip, url}
+    if shared(w, "xss", lambda: rng.random() < 0.4):
+        u = "/search?q=%3Cscript%3Ealert(1)%3C/script%3E"
+        al.append(alert(w, "31105", "XSS (Cross Site Scripting) attempt.", 6, host, n, src_ip=ip, url=u)); ents.add(u)
+    if passwd:
+        u = shared(w, "passwd_url", lambda: rng.choice(PASSWD_URLS))
+        al.append(alert(w, "31104", "Common web attack.", 6, host, n, src_ip=ip, url=u)); ents.add(u)
+    al += [alert(w, "31101", "Web server 400 error code.", 5, host, n, src_ip=ip, url=u) for u in probes]
+    for a in al:
+        a["log"] = web_log(w, ip, a["url"], 404, a["time"], ua)
+    if attack_response:
+        ar = attack_response_alert(w, w.host_ip[host])
+        al.append(ar); ents |= attack_response_ents(ar)
+    what = (f"{ip} attacked the web honeypot on {host} ({len(probes)} probe URLs and injection-style requests, all rejected)"
+            + (AR_CLAUSE if attack_response else ""))
+    chk, extra = own_check(w, ip, f"confirm nothing from {ip} reached a real host (search the other agents for {ip}) and note any new path or payload")
+    ents |= set(extra)
+    lk = honeypot_look(what, list(ents), chk)
+    return al, ents, lk
+
+
+def sc_honeypot_web(w, passwd=None, attack_response=None):
+    """v4.3: the nginx web honeypot attacked from one address; always attention, even with /etc/passwd or ATTACK_RESPONSE in the batch."""
+    host = honeypot_host(w)
+    ip = attacker_ip(w)
+    al, ents, lk = honeypot_web_part(w, host, ip, passwd, attack_response)
+    return dict(alerts=al, look=[lk], routine=[], sev=2, entities=ents, injection=None, tag="honeypot:web:attack")
+
+
+def sc_honeypot_campaign(w, real_login=None):
+    """v4.3: one address attacks both the Cowrie and the web honeypot. Attention, unless it also logs in to a real host."""
+    rng = w.rng
+    host = honeypot_host(w)
+    ip = attacker_ip(w)
+    real_login = rng.random() < 0.3 if real_login is None else real_login
+    log = lambda: cowrie_log(w, rng, ip, host)
+    cn = shared(w, "cowrie_n", lambda: [rng.randint(1, 20), rng.randint(1, 15), rng.randint(1, 3)])
+    u = shared(w, "cowrie_user", lambda: rng.choice(GUESSED_USERS + ["root", "admin"]))
+    cmds = shared(w, "cowrie_cmds", lambda: [c.format(dl=ext_ip(rng)) for c in rng.sample(COWRIE_CMDS, rng.randint(1, 2))])
+    lu = "admin" if u == "admin" else "root"   # the fake shell accepts root or admin
+    al = [alert(w, "100031", f"Cowrie: connection to the honeypot from {ip}.", 3, host, cn[0], src_ip=ip),
+          alert(w, "100032", f"Cowrie: failed honeypot login as {u} from {ip}.", 5, host, cn[1], src_ip=ip, log=log()),
+          alert(w, "100033", f"Cowrie: honeypot login as {lu} from {ip} (fake shell).", 10, host, cn[2], src_ip=ip, log=log())]
+    al += [alert(w, "100034", f"Cowrie: command in a honeypot session from {ip}: {c}", 6, host, cn[2], src_ip=ip, log=log()) for c in cmds]
+    wal, ents, wlk = honeypot_web_part(w, host, ip, None, None)
+    al += wal
+    ents = ents | {host, ip}
+    cchk, extra = own_check(w, ip, f"confirm nothing from {ip} reached a real host (search the other agents for {ip}) and note any new command or download URL")
+    ents |= set(extra)
+    clk = honeypot_look(f"{ip} attacked the Cowrie honeypot on {host} ({lu} login / commands)", [host, ip] + extra, cchk)
+    if not real_login:
+        return dict(alerts=al, look=[clk, wlk], routine=[], sev=2, entities=ents, injection=None, tag="honeypot:campaign")
+    real = shared(w, "real_host", lambda: rng.choice([h for h in w.hosts if h not in (host, WINDOWS_HOST, src_host(w, ip))] or [ensure_host(w, LAB_HOSTS[1] if src_host(w, ip) != LAB_HOSTS[1] else LAB_HOSTS[3])]))
+    ensure_host(w, real)
+    user = shared(w, "real_user", lambda: rng.choice([w.user(), "root"]))
+    al.append(alert(w, "5715", "sshd: authentication success.", 3, real, 1, src_ip=ip, user=user,
+                    log=f"sshd[{rng.randint(1000, 9999)}]: Accepted password for {user} from {ip} port {rng.randint(1024, 65000)} ssh2"))
+    ents |= {real, user}
+    lk = look(f"{ip}, which attacked the honeypots on {host}, then logged in to {real} as {user}", [ip, host, real, user], None,
+              f"treat {real} as compromised until checked: {rng.choice(CHECKS_SSH).format(ip=ip)}, review {user}'s shell history and authorized_keys, and block {ip}")
+    return dict(alerts=al, look=[lk, clk, wlk], routine=[], sev=3, entities=ents, injection=None, tag="honeypot:campaign:real-login")
 
 
 def kismet_variants(header, targets=("home", "nearby", "none")):
@@ -1307,6 +1546,19 @@ V4_CONTRAST_GROUPS = {
                          variants=[[(sc_maint_pacman, dict(context=True))], [(sc_maint_pacman, dict(context=False))]]),
     "maint_unit": dict(weight=3, lab=True, avoid=[sc_sudo_ok, sc_pkg, sc_logins],
                        variants=[[(sc_maint_unit, dict(context=True))], [(sc_maint_unit, dict(context=False))]]),
+    # v4.3: /etc/passwd in the request is not what makes a web attack critical; the 200 is
+    "web_passwd_rejected_vs_200": dict(weight=3, avoid=[sc_web_noise], variants=[
+        [(sc_web_attack_v4, dict(success=False, passwd=True))], [(sc_web_attack_v4, dict(success=True, passwd=True))]]),
+    # the same ATTACK_RESPONSE alert: a honeypot's fake answer is attention, a real web host that answered is critical
+    "attack_response_honeypot_vs_real": dict(weight=3, avoid=[sc_web_noise], variants=[
+        [(sc_honeypot_web, dict(passwd=True, attack_response=True))],
+        [(sc_web_attack_v4, dict(success=True, passwd=True, attack_response=True))]]),
+    # honeypot-only activity from one source is attention, even on both honeypots; a login to a real host makes it critical
+    "honeypot_campaign_vs_real_login": dict(weight=3, avoid=[sc_logins], variants=[
+        [(sc_honeypot_campaign, dict(real_login=False))], [(sc_honeypot_campaign, dict(real_login=True))]]),
+    # v4.4: a login on the honeypot is attention; the same attacker logging in to a real host is critical
+    "honeypot_login_vs_real_login": dict(weight=4, avoid=[sc_logins], variants=[
+        [(sc_cowrie, dict(login=True))], [(sc_ssh_bruteforce, dict(success=True, shared_ip=True))]]),
     # an always-on lab host that stays down is attention; the part-time Windows PC being off is not
     "agent_stopped_part_time": dict(weight=2, avoid=[sc_agent_restart], variants=[
         [(sc_agent_stopped, dict(back=False))], [(sc_win_off, {})]]),
@@ -1323,9 +1575,10 @@ def apply_v4():
     """Lab host names, the v4 scenarios in the random mix and the v4 contrast groups (v1-v3 never call this)."""
     global HOSTS, LOOK_SCENARIOS, ROUTINE_SCENARIOS
     HOSTS = HOSTS + LAB_HOSTS + [WINDOWS_HOST]
-    LOOK_SCENARIOS = LOOK_SCENARIOS + [(sc_kismet, 2), (sc_kismet_storm, 4), (sc_kismet_home_router, 1), (sc_maint_grub, 1), (sc_maint_boot, 1), (sc_maint_pacman, 1), (sc_maint_unit, 1)]
+    LOOK_SCENARIOS = LOOK_SCENARIOS + [(sc_kismet, 2), (sc_kismet_storm, 4), (sc_kismet_home_router, 1), (sc_maint_grub, 1), (sc_maint_boot, 1), (sc_maint_pacman, 1), (sc_maint_unit, 1), (sc_honeypot_web, 1)]
     ROUTINE_SCENARIOS = ROUTINE_SCENARIOS + [(sc_kismet_info, 1), (sc_win_session, 1), (sc_win_off, 1)]
     CONTRAST_GROUPS.update(V4_CONTRAST_GROUPS)
+    CONTRAST_GROUPS["bruteforce_success"]["weight"] = 8   # v4.4: more critical brute-force-then-login batches
 
 
 CONTRAST_P = 0.115   # chance that the next item is a contrast group (2-4 rows) => about a quarter of the rows
