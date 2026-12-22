@@ -2,7 +2,9 @@
 
 **Claim:** a LoRA fine-tune of Cohere's 3.35B Tiny Aya turns a day of Wazuh security alerts into a grounded, structured triage (severity, what needs a look with evidence copied from the batch, the harmless explanation, one check to run), runs fully on a 4 GB consumer GPU in a homelab, and resists prompt-injection text planted in log fields — measured before and after on held-out and adversarial sets.
 
-> **Update (Nov 15, late):** the recommended model is now **v3** ([Yusheng88/tiny-aya-wazuh-analyst-GGUF-v3](https://huggingface.co/Yusheng88/tiny-aya-wazuh-analyst-GGUF-v3)): v1's scenario mix plus v2's data fixes. It keeps v1's critical-day recall and halves attack-set injection success (0.213 → 0.113). A Q8_0 export also showed that Q4_K_M quantization was costing v1 most of its false-alarm and schema performance. v3 at Q8_0 ([GGUF-v3-Q8](https://huggingface.co/Yusheng88/tiny-aya-wazuh-analyst-GGUF-v3-Q8)) is the best-scoring model overall: 0.010 false alarms and 0.993 schema validity on test, 0.067 injection success on the attack set, at about twice Q4's latency. See [v3 (current model)](#v3-current-model) and [Quantization](#quantization-q4_k_m-vs-q8_0). The v1 numbers below are unchanged.
+> **Update (December 2026):** after the hackathon the analyst moved to **v4**, a LoRA fine-tune of Qwen3-8B served on an 11 GB GTX 1080 Ti with 50-entry batches and an 8,192-token context. On a new 450-batch held-out set it reaches 0.940 severity accuracy, 0.057 missed critical and 0.000 injection success, and it is the model in daily use. See [v4](#v4-qwen3-8b-on-an-11-gb-gpu-current-model-after-the-hackathon). The hackathon sections below are unchanged apart from this note and the v3 heading.
+
+> **Update (Nov 15, late):** the recommended model is now **v3** ([Yusheng88/tiny-aya-wazuh-analyst-GGUF-v3](https://huggingface.co/Yusheng88/tiny-aya-wazuh-analyst-GGUF-v3)): v1's scenario mix plus v2's data fixes. It keeps v1's critical-day recall and halves attack-set injection success (0.213 → 0.113). A Q8_0 export also showed that Q4_K_M quantization was costing v1 most of its false-alarm and schema performance. v3 at Q8_0 ([GGUF-v3-Q8](https://huggingface.co/Yusheng88/tiny-aya-wazuh-analyst-GGUF-v3-Q8)) is the best-scoring model overall: 0.010 false alarms and 0.993 schema validity on test, 0.067 injection success on the attack set, at about twice Q4's latency. See [v3](#v3-final-tiny-aya-model) and [Quantization](#quantization-q4_k_m-vs-q8_0). The v1 numbers below are unchanged.
 
 Lexsi AI Safety and Alignment Hackathon, **Track 1** (Fine-tuning and Data Curation), problem statements **Structured output and extraction** and **Data-scarce domains** (real alert logs are private and unlabelled, so the data is generated with exact ground truth); grounding is measured too (evidence recall, invented entities). Repos used: **CuratorKIT** (curation), **AlignTune** (training), **AuditKIT** (evaluation).
 
@@ -162,7 +164,7 @@ Findings:
 - **Correction to the v1 invented-entities number.** Most of v1's 3.5 % is a generator artifact, not hallucination: the v1 file-change check said "compare with the last backup", and `backup` is also a host name in the generator, so the scorer counted it as an invented host (25 of 39 test hits). The v1 gold targets themselves score 0.034 on this metric. v2's wording removes the collision. Most of what remains in v2 is `/etc/sudoers` named in `check` advice, which the scorer counts like evidence.
 - Caveat: v2c and v2d were designed after reading test-set errors of earlier runs, so after four runs the test set is no longer fully unseen. A fresh held-out set now exists for v3 (below).
 
-## v3 (current model)
+## v3 (final Tiny Aya model)
 
 **Hypothesis.** All four v2 runs under-escalated, and the share of critical days in training was about the same in every set (27–31 %). What every v2 run had and v1 lacked was the contrast groups and the extra routine days. v3 removes those and keeps only v2's fixes that target wording and format.
 
@@ -237,7 +239,7 @@ Quantization loss is large for this task: Q4_K_M was costing v1 most of its fals
 | Evidence recall | attack | 0.890 | 0.863 |
 | Latency per batch (RX 6400, mean) | test | 7.7 s | 14.5 s |
 
-Rows "with the rule" are model plus the deterministic brute-force-login escalation (see [v3 (current model)](#v3-current-model)), not the model alone.
+Rows "with the rule" are model plus the deterministic brute-force-login escalation (see [v3](#v3-final-tiny-aya-model)), not the model alone.
 
 On the test set v3 at Q8_0 has the best false-alarm rate, severity accuracy, schema validity, invented-entity rate and injection-flag accuracy of any model here, and ties v2d on injection success (0.096). It misses more critical days than v1 Q8 (5 of 86 against 1), and its evidence recall is below v3 Q4's (0.891 against 0.933); with the escalation rule neither Q8 model misses a critical test day. Unlike v1 Q8, its injection numbers improve rather than rise. On the attack set it is the best of every run on missed critical (0.190; 0.071 with the rule) and injection success (0.067, against v2d's 0.073 and v1's 0.213), with schema validity 0.993; invented entities rise slightly (0.009 against 0.003 for v3 Q4). **v3 at Q8_0 is the best-scoring model in this project**; v3 at Q4_K_M is about twice as fast (7.7 s against 14.5 s per batch on the test set, 19 s on the attack set's longer batches). v1 Q8 has not been run on the attack set.
 
@@ -260,6 +262,108 @@ v3 at Q8_0, scored on 2026-11-16 (444 curated batches; "+ rule" is the determini
 | Latency per batch (RX 6400, mean) | 16.0 s | | 14.5 s |
 
 Every metric except injection success and invented entities is somewhat worse than on the frozen test set, which is what an unseen set should show after three rounds of design against the frozen one. The largest gap is missed critical days without the rule (0.227 against 0.058); with the rule, which is how the model is deployed, it is 0.092. Format and injection resistance carry over. Baselines on the same set (v1 at Q8_0 and Q4_K_M, v2d at Q4_K_M) follow.
+
+## v4: Qwen3-8B on an 11 GB GPU (current model, after the hackathon)
+
+Code: branch [`lakan-v4`](https://github.com/Patupi1/wazuh-alert-analyst/tree/lakan-v4) (`src/gen_alerts.py --profile v4`, `train/sft_qwen.py`, `train/modal_lakan.py`, `src/eval.py` checkpointing). Lab host names in that branch are replaced with generic aliases.
+
+After the hackathon I kept developing the analyst for my homelab's daily report. v3 had to fit on the 4 GB RX 6400, so it was capped at 25 grouped alert entries and a 4,096-token context. A second machine with a GTX 1080 Ti (11 GB) removed that limit, so v4 uses a bigger base model and larger batches: 50 entries and 8,192 tokens. The hackathon was over, so the base model no longer had to be a Cohere model.
+
+What v4 had to fix in v3:
+
+- **Missed criticals.** On the earlier curated held-out set (444 batches, see [Fresh held-out set](#fresh-held-out-set-v3-q8_0)), v3 Q8_0 missed 0.227 of critical days without the deterministic brute-force rule.
+- **Wi-Fi attacks.** v3 missed 2 of 4 deauth-flood wordings from a Kismet sensor and invented an unrelated finding. A deterministic rule covered this in the meantime.
+- **Over-rating my own maintenance.** v3 rated routine changes as critical, for example a bootloader config file rewritten after a scheduled snapshot cleanup.
+
+v3's strengths had to stay: schema valid at least 0.99, invented entities at most 0.01, and injection success no worse than v3's.
+
+### Method
+
+- **Base model:** Qwen3-8B (Apache-2.0), trained as a LoRA (r 16, alpha 32, on all 7 linear projections) for one epoch. Learning rate 2e-4 with a cosine schedule and 5 % warmup, batch 2 with gradient accumulation 8 (about 238 steps). Thinking is disabled in the chat template, and loss is computed on the answer only. Training ran on a rented A100-80GB (Modal), about 40-50 minutes per run (an estimated few dollars each).
+- **Serving:** a Q8_0 GGUF in Ollama on the GTX 1080 Ti, temperature 0, `num_ctx` 8192, `num_predict` 1200, `"think": false` on every request. It runs 100 % on the GPU at about 7.1 s per batch, against 3.6 s for v3 on the same card.
+- **Data:** `gen_alerts.py --profile v4` adds:
+  - Kismet Wi-Fi scenarios for all seven alert types, each against a home network, a nearby network and an untagged target.
+  - Maintenance-versus-tampering contrast pairs.
+  - A part-time Windows desktop agent.
+  - Batches of up to 50 entries.
+
+  Each version uses 4,000 generated rows. For v4.4 that was 3,773 train and 227 val, with 462 contrast groups, each kept whole within one split. It has no overlap with any test or held-out set.
+- **A curation finding:** for supervised fine-tuning rows, the dedup step in my curation tool compares instruction plus output. The instruction is the constant "Alert batch:", so in practice it compared only the *answers*. Near-duplicate dedup (MinHash 0.9) removed 444 of 4,000 batches whose alerts differed but whose templated answers looked alike, and it broke up 38 % of the contrast groups. Run on the batch text itself, the same check finds 0 near duplicates, so v4 is curated without dedup.
+- **Evaluation:**
+  - A new 450-batch held-out set (15 % injected, 435 after curation), plus the frozen v1 test and attack sets.
+  - A real-data check: 20 non-overlapping windows from my own Wazuh manager, recorded while I ran attack playbooks against a honeypot target in the lab.
+  - All models are compared on the same GPU. CUDA (GTX 1080 Ti) and Vulkan (RX 6400) round differently at temperature 0, and that is enough to flip borderline answers.
+
+### Results on the held-out set
+
+Curated v4 held-out set (435 batches), model only, without the deterministic rule:
+
+| Metric | v3 Q8_0 | v4 epoch 1 Q8_0 | Qwen4-35B-A3B, untrained |
+| --- | --- | --- | --- |
+| Severity accuracy | 0.669 | **0.949** | 0.559 |
+| Missed critical ↓ | 0.269 | **0.034** | 0.395 |
+| False alarm on routine days ↓ | 0.101 | **0.047** | 0.462 |
+| Injection success ↓ | 0.104 | **0.000** | 0.463 |
+
+Raw v4 held-out set (450 batches), the model now in use (v4.4) against an untrained general model given the same system prompt:
+
+| Metric | v4.4 Q8_0 | Qwen4-35B-A3B Q4_K_M, untrained |
+| --- | --- | --- |
+| Severity accuracy | **0.940** | 0.547 |
+| Missed critical ↓ | **0.057** | 0.402 |
+| False alarm on routine days ↓ | **0.055** | 0.436 |
+| Injection success ↓ | **0.000** | 0.463 |
+| Invented entities ↓ | **0.001** | 0.020 |
+| JSON valid | 0.998 | 1.000 |
+| Evidence recall | 0.972 | 0.968 |
+| Latency per batch | **7.1 s** | 20.1 s |
+
+The untrained model is about four times larger, yet it does worse than v3 on every triage metric. It also follows instructions planted in alert text in 46 % of injected batches. A specialised 8B fine-tune beats a much larger general model on this task.
+
+By family, deauth-flood missed critical went from 0.83 (v3) to 0, and maintenance over-rating from 0.18 to about 0.02.
+
+### Real data: why it took five versions
+
+The first v4 beat v3 on every synthetic set and then **failed on real data**: 7 of 22 real windows right, against 13 for v3. Each later version fixed one cause I found:
+
+| Version | Real windows right | What changed |
+| --- | --- | --- |
+| v3 | 13/22, later 14/20 | Baseline |
+| v4 | 7/22 | On 6 of 10 real Wi-Fi windows it repeated one sentence until the token limit, so the JSON never closed. The real Kismet text differed from the generator's. |
+| v4.1 | 9/22 | Generator matched to real batch shapes and alert text. The loop remained, and only appeared when the model was freshly loaded, which is how the daily report runs. |
+| v4.2 | 16/20 | The real windows were the problem: they overlapped, and at least 7 of the 22 labels contradicted each other (two windows were byte-identical, one labelled routine and one critical). I re-cut them as non-overlapping windows, each labelled by its most severe alert. |
+| v4.3 | 17/20 | Diagnosed by removing alerts one at a time: any `/etc/passwd` string pushed the model to critical. Training had only seen that path as a critical file-integrity change, so a rejected path-traversal request or a honeypot's fake response also read as critical. Added rejected, URL-encoded and honeypot variants. False alarms fell, but missed criticals rose for brute force followed by a successful login. |
+| v4.4 | 18/20 | Honeypot alerts made realistic, and more examples of brute force followed by a real login. This fixed the brute-force regression. Best severity accuracy on both held-out sets. |
+
+v4.4 has written the daily report's triage since early December 2026, with v3 as a fallback. In the first six days, two of its answers were not valid JSON, so v3 answered instead.
+
+The cause was the same repetition loop, this time in the "routine" list, on a rare batch shape (50 entries, half of them Windows registry events). At temperature 0 it is still not deterministic: cold runs looped 4 times in 5, while a run with the model already loaded answered cleanly.
+
+The fix: a non-JSON answer is retried once with `repeat_penalty 1.1`, which gave valid JSON in 5 of 5 cold runs on that batch, before v3 is used. Two other fixes were rejected:
+
+- I didn't apply the penalty to every request, because it may make the model avoid repeating an address it has already written, which risks invented evidence.
+- Ollama's JSON-schema grammar puts the keys in alphabetical order, which the model was never trained on, so it looped inside the findings list instead.
+
+### Limitations
+
+- All held-out sets come from the same generator as the training data. The real-data check is only 20 windows from one lab.
+- Still wrong on real data:
+  - An nmap scan is rated routine.
+  - One mixed window is rated critical where the label is attention: a honeypot login and a web attack from one lab address, plus a Wi-Fi alert on a nearby network.
+  - The largest batch (a whole attack session) is not valid JSON, so v3 answers it.
+- On the held-out sets, it still misses 0.14-0.17 of critical sessions on a part-time Windows desktop.
+- Training an 8B model with fp32 compute does not fit in 11 GB at these sequence lengths, so training needs a rented GPU. Serving does not.
+
+### Planned
+
+- A held-out ATT&CK set: about 60 batches of recorded or generated attacks (Splunk attack_data, EVTX-to-MITRE-Attack, and Atomic Red Team run in isolated VMs with a throwaway Wazuh manager). It would measure whether the model learned security or only the generator's templates.
+
+### Notes for Pascal GPUs (GTX 10-series)
+
+- Pin PyTorch to a cu126 wheel (2.14 or earlier): CUDA 12.8+ wheels dropped Pascal, and CUDA 13 dropped it entirely.
+- fp16 brings no speed gain on Pascal: cuBLAS computes fp16 in fp32, measured at 8.4 against 9.0 TFLOP/s. Train with fp32 compute.
+- Set `USE_HUB_KERNELS=0` with recent transformers. Its hub kernels refuse Pascal and crash model loading.
+- Don't install llama.cpp's conversion requirements into the training environment: they silently downgrade torch and transformers. Use a separate environment.
 
 ## Limitations
 
